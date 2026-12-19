@@ -1,0 +1,853 @@
+package com.example.ui
+
+import android.app.Application
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.audio.AudioEngine
+import com.example.audio.AudioFileDecoder
+import com.example.data.AppSettings
+import com.example.data.FeedEntry
+import com.example.data.JsonCodec
+import com.example.data.Makam
+import com.example.data.MakamCandidate
+import com.example.data.MakamRepository
+import com.example.data.ModulationPhase
+import com.example.data.ModulationRecord
+import com.example.data.ModulationSnapshot
+import com.example.data.PersonalTemplate
+import com.example.data.PreferencesManager
+import com.example.data.SessionSegment
+import com.example.data.TimelinePoint
+import com.example.data.db.AppDatabase
+import com.example.data.db.LearningEventEntity
+import com.example.data.db.SessionEntity
+import com.example.dsp.KomaSystem
+import com.example.dsp.PitchFrame
+import com.example.engine.MakamClassifier
+import com.example.engine.ModulationTracker
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.Locale
+
+enum class AnalysisMode { IDLE, LIVE_MIC, FILE_ANALYSIS, TEACH, CALIBRATION }
+
+data class PendingFeedback(
+    val sourceType: String,
+    val startedAtMs: Long,
+    val durationMs: Long,
+    val segments: List<SessionSegment>,
+    val modulations: List<ModulationRecord>,
+    val sessionHistogram: DoubleArray,
+    val avgAbsDeviation: Double,
+    val primaryTonicKoma: Int,
+    val primaryTonicName: String,
+    val savedAudioPath: String?
+)
+
+data class SessionSummaryUi(
+    val primaryMakamName: String,
+    val primaryTonicName: String,
+    val durationMs: Long,
+    val segments: List<SessionSegment>,
+    val modulations: List<ModulationRecord>,
+    val avgAbsDeviation: Double,
+    val usedKomaClasses: List<Int>,
+    val sessionHistogram: DoubleArray
+)
+
+data class LiveUiState(
+    val mode: AnalysisMode = AnalysisMode.IDLE,
+    val elapsedMs: Long = 0L,
+    val fileProgress: Float = 0f,
+    val fileName: String? = null,
+    val currentReading: KomaSystem.KomaReading? = null,
+    val currentConfidence: Double = 0.0,
+    val currentRmsDb: Double = -96.0,
+    val isVoicedNow: Boolean = false,
+    val topCandidates: List<MakamCandidate> = emptyList(),
+    val modulation: ModulationSnapshot = ModulationSnapshot(
+        phase = ModulationPhase.ANA_MAKAM,
+        activeMakam = null,
+        activeTonicKoma = 0,
+        activeTonicName = "—",
+        activeConfidence = 0,
+        candidateMakam = null,
+        candidateTonicName = null,
+        candidateProgress = 0f,
+        bannerMessage = null,
+        initialMakamId = null
+    ),
+    val timeline: List<TimelinePoint> = emptyList(),
+    val liveHistogram: DoubleArray = DoubleArray(KomaSystem.BINS_PER_OCTAVE),
+    val feed: List<FeedEntry> = emptyList(),
+    val teachTargetMakam: Makam? = null,
+    val teachElapsedSec: Int = 0,
+    val teachGoalSec: Int = 60,
+    val calibrationElapsedSec: Int = 0,
+    val errorMessage: String? = null,
+    val statusToast: String? = null,
+    val pendingUndoEvent: LearningEventEntity? = null
+)
+
+class MakamViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = AppDatabase.getInstance(application)
+    val repository = MakamRepository(application, database.appDao())
+    private val prefs = PreferencesManager(application)
+    private val audioEngine = AudioEngine(application)
+    private val fileDecoder = AudioFileDecoder(application)
+    private val classifier = MakamClassifier()
+    private val modulationTracker = ModulationTracker(minHoldMs = 6500L, minLeadMarginPercent = 15.0)
+
+    val settings: StateFlow<AppSettings> = prefs.settings
+    val makams: StateFlow<List<Makam>> = repository.makamsFlow.stateIn(
+        viewModelScope, SharingStarted.Eagerly, emptyList()
+    )
+    val personalTemplates: StateFlow<Map<String, PersonalTemplate>> = repository.personalTemplatesFlow.stateIn(
+        viewModelScope, SharingStarted.Eagerly, emptyMap()
+    )
+    val learningEvents: StateFlow<List<LearningEventEntity>> = repository.learningEventsFlow.stateIn(
+        viewModelScope, SharingStarted.Eagerly, emptyList()
+    )
+    val sessions: StateFlow<List<SessionEntity>> = repository.sessionsFlow.stateIn(
+        viewModelScope, SharingStarted.Eagerly, emptyList()
+    )
+
+    private val _liveState = MutableStateFlow(LiveUiState())
+    val liveState: StateFlow<LiveUiState> = _liveState.asStateFlow()
+
+    private val _pendingFeedback = MutableStateFlow<PendingFeedback?>(null)
+    val pendingFeedback: StateFlow<PendingFeedback?> = _pendingFeedback.asStateFlow()
+
+    private val _lastSummary = MutableStateFlow<SessionSummaryUi?>(null)
+    val lastSummary: StateFlow<SessionSummaryUi?> = _lastSummary.asStateFlow()
+
+    private var activeJob: Job? = null
+    private var sessionStartedAtMs: Long = 0L
+    private var lastClassifyTsMs: Long = -1000L
+    private var lastTimelineTsMs: Long = -100L
+    private var lastUiUpdateTsMs: Long = -100L
+    private val timelineBuffer = ArrayDeque<TimelinePoint>(260)
+
+    init {
+        viewModelScope.launch {
+            repository.ensureSeeded()
+        }
+    }
+
+    fun startLiveMic() {
+        stopCurrentSession(openFeedback = false)
+        classifier.reset()
+        modulationTracker.reset()
+        timelineBuffer.clear()
+        sessionStartedAtMs = System.currentTimeMillis()
+        lastClassifyTsMs = -1000L
+        lastTimelineTsMs = -100L
+        lastUiUpdateTsMs = -100L
+
+        _liveState.update {
+            LiveUiState(
+                mode = AnalysisMode.LIVE_MIC,
+                errorMessage = null
+            )
+        }
+
+        activeJob = viewModelScope.launch {
+            try {
+                audioEngine.capturePitchStream(
+                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    voiceRangeProvider = { settings.value.voiceRange },
+                    saveRawAudio = settings.value.saveRawAudio
+                ).collect { frame ->
+                    handlePitchFrame(frame, AnalysisMode.LIVE_MIC, fileProgress = 0f)
+                }
+            } catch (_: CancellationException) {
+                // normal stop
+            } catch (e: Exception) {
+                _liveState.update {
+                    it.copy(
+                        mode = AnalysisMode.IDLE,
+                        errorMessage = e.message ?: "Mikrofon akışı sırasında hata oluştu."
+                    )
+                }
+            }
+        }
+    }
+
+    fun analyzeAudioFile(uri: Uri, displayName: String?) {
+        stopCurrentSession(openFeedback = false)
+        classifier.reset()
+        modulationTracker.reset()
+        timelineBuffer.clear()
+        sessionStartedAtMs = System.currentTimeMillis()
+        lastClassifyTsMs = -1000L
+        lastTimelineTsMs = -100L
+        lastUiUpdateTsMs = -100L
+
+        _liveState.update {
+            LiveUiState(
+                mode = AnalysisMode.FILE_ANALYSIS,
+                fileName = displayName ?: "Ses dosyası",
+                fileProgress = 0f,
+                errorMessage = null
+            )
+        }
+
+        activeJob = viewModelScope.launch {
+            try {
+                val cfg = settings.value
+                val finalDurationMs = fileDecoder.analyzeAudioFile(
+                    uri = uri,
+                    confidenceThreshold = cfg.confidenceThreshold,
+                    voiceRange = cfg.voiceRange
+                ) { dp ->
+                    val f = dp.frame
+                    if (f != null) {
+                        handlePitchFrame(f, AnalysisMode.FILE_ANALYSIS, fileProgress = dp.progress)
+                    } else {
+                        _liveState.update { it.copy(fileProgress = dp.progress, elapsedMs = dp.totalDurationMs) }
+                    }
+                }
+                finalizeAndPromptFeedback(
+                    sourceType = "file",
+                    endTimestampMs = finalDurationMs.coerceAtLeast(_liveState.value.elapsedMs),
+                    savedAudioPath = null
+                )
+            } catch (_: CancellationException) {
+                // cancelled by user
+            } catch (e: Exception) {
+                _liveState.update {
+                    it.copy(
+                        mode = AnalysisMode.IDLE,
+                        errorMessage = e.message ?: "Ses dosyası çözümlenemedi."
+                    )
+                }
+            }
+        }
+    }
+
+    fun startTeachMode(makam: Makam, goalSec: Int = 60) {
+        stopCurrentSession(openFeedback = false)
+        classifier.reset()
+        modulationTracker.reset()
+        timelineBuffer.clear()
+        sessionStartedAtMs = System.currentTimeMillis()
+        lastTimelineTsMs = -100L
+        lastUiUpdateTsMs = -100L
+
+        _liveState.update {
+            LiveUiState(
+                mode = AnalysisMode.TEACH,
+                teachTargetMakam = makam,
+                teachGoalSec = goalSec,
+                teachElapsedSec = 0
+            )
+        }
+
+        activeJob = viewModelScope.launch {
+            try {
+                audioEngine.capturePitchStream(
+                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    voiceRangeProvider = { settings.value.voiceRange },
+                    saveRawAudio = false
+                ).collect { frame ->
+                    handleTeachFrame(frame, makam, goalSec)
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                _liveState.update {
+                    it.copy(
+                        mode = AnalysisMode.IDLE,
+                        errorMessage = e.message ?: "Öğret modu başlatılamadı."
+                    )
+                }
+            }
+        }
+    }
+
+    fun finishTeachModeAndSave() {
+        val target = _liveState.value.teachTargetMakam
+        val durationSec = classifier.getTotalVoicedSeconds().coerceAtLeast((_liveState.value.elapsedMs / 1000.0))
+        val rawHist = classifier.getSessionHistogramCopy()
+        val bias = classifier.getAverageSignedDeviation()
+        stopCurrentSession(openFeedback = false)
+
+        if (target == null || rawHist.sum() < 5.0) {
+            showToast("Yeterli ses verisi toplanamadı. En az birkaç saniye okuyun.")
+            return
+        }
+
+        viewModelScope.launch {
+            // Find strongest tonic bin inside rawHist to align template to karar=0
+            val dominantBin = rawHist.indices.maxByOrNull { rawHist[it] } ?: 0
+            val alignedHist = shiftHistogram(rawHist, dominantBin)
+
+            repository.recordLearningEvent(
+                makam = target,
+                histogram = alignedHist,
+                durationSec = durationSec.coerceAtLeast(10.0),
+                weightMultiplier = 1.5,
+                avgBiasKoma = bias,
+                source = "ogret"
+            )
+            // Compute updated stats message
+            val updatedEvents = learningEvents.value.filter { it.makamId == target.id }
+            val count = updatedEvents.size + 1
+            val totalMin = ((updatedEvents.sumOf { it.durationSec } + durationSec) / 60.0).toInt().coerceAtLeast(1)
+            val msg = if ((updatedEvents.sumOf { it.durationSec } + durationSec) >= 300.0) {
+                "${target.ad} şablonun $count. kez güncellendi (toplam $totalMin dk) · Bu makamı artık daha iyi tanıyorum"
+            } else {
+                "${target.ad} şablonun $count. kez güncellendi (toplam $totalMin dk)"
+            }
+            showToast(msg)
+        }
+    }
+
+    fun startCalibration20s() {
+        stopCurrentSession(openFeedback = false)
+        classifier.reset()
+        sessionStartedAtMs = System.currentTimeMillis()
+        _liveState.update {
+            LiveUiState(
+                mode = AnalysisMode.CALIBRATION,
+                calibrationElapsedSec = 0
+            )
+        }
+        activeJob = viewModelScope.launch {
+            try {
+                audioEngine.capturePitchStream(
+                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    voiceRangeProvider = { KomaSystem.VoiceRange.ALL },
+                    saveRawAudio = false
+                ).collect { frame ->
+                    val elapsedSec = (frame.timestampMs / 1000L).toInt()
+                    val cfg = settings.value
+                    var reading: KomaSystem.KomaReading? = null
+                    if (frame.isVoiced) {
+                        reading = KomaSystem.analyzeFrequency(
+                            frame.freqHz, cfg.referenceA4Hz, cfg.ahenk.offsetKoma
+                        )
+                        classifier.addObservation(
+                            frame.timestampMs,
+                            frame.freqHz,
+                            frame.confidence,
+                            reading.continuousKoma,
+                            reading.deviationKoma
+                        )
+                    }
+                    _liveState.update {
+                        it.copy(
+                            elapsedMs = frame.timestampMs,
+                            calibrationElapsedSec = elapsedSec.coerceAtMost(20),
+                            currentReading = reading ?: it.currentReading,
+                            isVoicedNow = frame.isVoiced,
+                            currentRmsDb = frame.rmsDb
+                        )
+                    }
+                    if (elapsedSec >= 20) {
+                        completeCalibration()
+                    }
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                _liveState.update {
+                    it.copy(mode = AnalysisMode.IDLE, errorMessage = e.message)
+                }
+            }
+        }
+    }
+
+    private fun completeCalibration() {
+        val bias = classifier.getAverageSignedDeviation().coerceIn(-1.5, 1.5)
+        val (minHz, maxHz) = classifier.getObservedRangeHz()
+        activeJob?.cancel()
+        activeJob = null
+        _liveState.update { it.copy(mode = AnalysisMode.IDLE) }
+
+        if (maxHz > minHz && minHz > 0.0) {
+            prefs.update {
+                it.copy(
+                    calibrationBiasKoma = bias,
+                    calibratedMinHz = minHz,
+                    calibratedMaxHz = maxHz,
+                    isCalibrated = true
+                )
+            }
+            val sign = if (bias >= 0) "+" else ""
+            showToast("Kalibrasyon tamamlandı · Sapma telafisi: ${sign}${String.format(Locale.US, "%.2f", bias)} k")
+        } else {
+            showToast("Kalibrasyon için yeterli ses algılanamadı.")
+        }
+    }
+
+    fun stopCurrentSession(openFeedback: Boolean = true) {
+        val prevMode = _liveState.value.mode
+        val endMs = _liveState.value.elapsedMs
+        val savedPath = audioEngine.lastSavedAudioPath
+        activeJob?.cancel()
+        activeJob = null
+
+        if (openFeedback && (prevMode == AnalysisMode.LIVE_MIC || prevMode == AnalysisMode.FILE_ANALYSIS) && endMs >= 2500L) {
+            finalizeAndPromptFeedback(
+                sourceType = if (prevMode == AnalysisMode.FILE_ANALYSIS) "file" else "mic",
+                endTimestampMs = endMs,
+                savedAudioPath = if (settings.value.saveRawAudio) savedPath else null
+            )
+        } else {
+            // Delete raw recording immediately if privacy toggle is off
+            if (!settings.value.saveRawAudio && savedPath != null) {
+                try { File(savedPath).delete() } catch (_: Exception) {}
+            }
+            _liveState.update { it.copy(mode = AnalysisMode.IDLE) }
+        }
+    }
+
+    private fun handlePitchFrame(
+        frame: PitchFrame,
+        mode: AnalysisMode,
+        fileProgress: Float
+    ) {
+        val cfg = settings.value
+        val curMod = _liveState.value.modulation
+        var reading: KomaSystem.KomaReading? = null
+
+        if (frame.isVoiced) {
+            reading = KomaSystem.analyzeFrequency(
+                freqHz = frame.freqHz,
+                referenceA4Hz = cfg.referenceA4Hz,
+                ahenkOffsetKoma = cfg.ahenk.offsetKoma,
+                detectedTonicKoma = curMod.activeTonicKoma
+            )
+            classifier.addObservation(
+                timestampMs = frame.timestampMs,
+                freqHz = frame.freqHz,
+                confidence = frame.confidence,
+                continuousKoma = reading.continuousKoma,
+                deviationKoma = reading.deviationKoma,
+                shortHalfLifeSec = cfg.shortWindowSec,
+                longHalfLifeSec = cfg.longWindowSec * 0.45,
+                calibrationBiasKoma = cfg.calibrationBiasKoma
+            )
+            modulationTracker.recordPitchSample(
+                continuousKoma = reading.continuousKoma,
+                absDevKoma = kotlin.math.abs(reading.deviationKoma),
+                currentConf = curMod.activeConfidence
+            )
+            if (frame.timestampMs - lastTimelineTsMs >= 55L) {
+                lastTimelineTsMs = frame.timestampMs
+                timelineBuffer.addLast(
+                    TimelinePoint(
+                        timeMs = frame.timestampMs,
+                        continuousKoma = reading.continuousKoma,
+                        perdeName = reading.perdeName,
+                        deviationKoma = reading.deviationKoma,
+                        makamId = curMod.activeMakam?.id,
+                        colorHex = curMod.activeMakam?.renkHex ?: "#E5A93C"
+                    )
+                )
+                while (timelineBuffer.size > 240) timelineBuffer.removeFirst()
+            }
+        }
+
+        var topLong = _liveState.value.topCandidates
+        var modSnap = _liveState.value.modulation
+        if (frame.timestampMs - lastClassifyTsMs >= 220L) {
+            lastClassifyTsMs = frame.timestampMs
+            val currentMakams = makams.value
+            val currentTemplates = personalTemplates.value
+            topLong = classifier.classify(currentMakams, currentTemplates, useShortWindow = false)
+            val topShort = classifier.classify(currentMakams, currentTemplates, useShortWindow = true)
+            modSnap = modulationTracker.update(
+                timestampMs = frame.timestampMs,
+                longTop = topLong,
+                shortTop = topShort,
+                shortHistogram = classifier.getShortHistogramCopy()
+            )
+        }
+
+        // Smooth UI update cadence (~25 Hz max) so UI stays buttery & low power
+        if (frame.timestampMs - lastUiUpdateTsMs >= 40L || mode == AnalysisMode.FILE_ANALYSIS && fileProgress >= 0.99f) {
+            lastUiUpdateTsMs = frame.timestampMs
+            _liveState.update {
+                it.copy(
+                    mode = mode,
+                    elapsedMs = frame.timestampMs,
+                    fileProgress = fileProgress,
+                    currentReading = reading ?: it.currentReading,
+                    currentConfidence = if (frame.isVoiced) frame.confidence else it.currentConfidence * 0.9,
+                    currentRmsDb = frame.rmsDb,
+                    isVoicedNow = frame.isVoiced,
+                    topCandidates = topLong,
+                    modulation = modSnap,
+                    timeline = timelineBuffer.toList(),
+                    liveHistogram = classifier.getLongHistogramCopy(),
+                    feed = modulationTracker.feedEntries.toList()
+                )
+            }
+        }
+    }
+
+    private fun handleTeachFrame(frame: PitchFrame, target: Makam, goalSec: Int) {
+        val cfg = settings.value
+        var reading: KomaSystem.KomaReading? = null
+        if (frame.isVoiced) {
+            reading = KomaSystem.analyzeFrequency(
+                frame.freqHz, cfg.referenceA4Hz, cfg.ahenk.offsetKoma
+            )
+            classifier.addObservation(
+                frame.timestampMs,
+                frame.freqHz,
+                frame.confidence,
+                reading.continuousKoma,
+                reading.deviationKoma,
+                calibrationBiasKoma = cfg.calibrationBiasKoma
+            )
+            if (frame.timestampMs - lastTimelineTsMs >= 65L) {
+                lastTimelineTsMs = frame.timestampMs
+                timelineBuffer.addLast(
+                    TimelinePoint(
+                        timeMs = frame.timestampMs,
+                        continuousKoma = reading.continuousKoma,
+                        perdeName = reading.perdeName,
+                        deviationKoma = reading.deviationKoma,
+                        makamId = target.id,
+                        colorHex = target.renkHex
+                    )
+                )
+                while (timelineBuffer.size > 160) timelineBuffer.removeFirst()
+            }
+        }
+        if (frame.timestampMs - lastUiUpdateTsMs >= 60L) {
+            lastUiUpdateTsMs = frame.timestampMs
+            _liveState.update {
+                it.copy(
+                    elapsedMs = frame.timestampMs,
+                    teachElapsedSec = (frame.timestampMs / 1000L).toInt(),
+                    currentReading = reading ?: it.currentReading,
+                    isVoicedNow = frame.isVoiced,
+                    currentRmsDb = frame.rmsDb,
+                    liveHistogram = classifier.getSessionHistogramCopy(),
+                    timeline = timelineBuffer.toList()
+                )
+            }
+        }
+    }
+
+    private fun finalizeAndPromptFeedback(
+        sourceType: String,
+        endTimestampMs: Long,
+        savedAudioPath: String?
+    ) {
+        val segments = modulationTracker.finalizeSegments(endTimestampMs)
+        val sessionHist = classifier.getSessionHistogramCopy()
+        val modSnap = _liveState.value.modulation
+        val topCand = _liveState.value.topCandidates.firstOrNull()
+        val avgDev = classifier.getAverageAbsDeviation()
+
+        _liveState.update { it.copy(mode = AnalysisMode.IDLE) }
+
+        val effectiveSegments = if (segments.isNotEmpty()) {
+            segments
+        } else if (topCand != null) {
+            listOf(
+                SessionSegment(
+                    id = "seg_main",
+                    startMs = 0L,
+                    endMs = endTimestampMs,
+                    detectedMakamId = topCand.makam.id,
+                    detectedMakamName = topCand.makam.ad,
+                    detectedTonicKoma = topCand.tonicKoma,
+                    histogram = sessionHist,
+                    avgAbsDeviation = avgDev,
+                    avgConfidence = topCand.confidencePercent
+                )
+            )
+        } else {
+            emptyList()
+        }
+
+        if (effectiveSegments.isEmpty() || sessionHist.sum() < 3.0) {
+            if (!settings.value.saveRawAudio && savedAudioPath != null) {
+                try { File(savedAudioPath).delete() } catch (_: Exception) {}
+            }
+            showToast("Yeterli ses verisi algılanamadı.")
+            return
+        }
+
+        _pendingFeedback.value = PendingFeedback(
+            sourceType = sourceType,
+            startedAtMs = sessionStartedAtMs,
+            durationMs = endTimestampMs,
+            segments = effectiveSegments,
+            modulations = modulationTracker.modulationRecords.toList(),
+            sessionHistogram = sessionHist,
+            avgAbsDeviation = avgDev,
+            primaryTonicKoma = modSnap.activeTonicKoma,
+            primaryTonicName = if (modSnap.activeTonicName != "—") modSnap.activeTonicName else (topCand?.tonicName ?: "Dügâh"),
+            savedAudioPath = savedAudioPath
+        )
+    }
+
+    /**
+     * Commits end-of-performance user feedback.
+     * Each segment decision maps to either:
+     * - confirmed = true -> weight x1.0 into detected makam
+     * - confirmed = false (corrected) -> weight x2.0 into user-selected makam (NOT added to wrong makam)
+     * - skipped (null) -> excluded from learning!
+     */
+    fun submitFeedback(
+        decisions: Map<String, Pair<Makam, Boolean>> // segmentId -> (chosenMakam, wasCorrect)
+    ) {
+        val fb = _pendingFeedback.value ?: return
+        _pendingFeedback.value = null
+
+        viewModelScope.launch {
+            val updatedMessages = mutableListOf<String>()
+            val finalSegments = fb.segments.map { seg ->
+                val dec = decisions[seg.id]
+                if (dec != null) {
+                    val (chosenMakam, wasCorrect) = dec
+                    val weight = if (wasCorrect) 1.0 else 2.0
+                    val source = if (wasCorrect) "onay" else "duzeltme"
+                    val segHist = if (seg.histogram.sum() > 0.5) seg.histogram else fb.sessionHistogram
+                    val aligned = shiftHistogram(segHist, seg.detectedTonicKoma * 2)
+                    val segDurSec = ((seg.endMs - seg.startMs) / 1000.0).coerceAtLeast(3.0)
+
+                    repository.recordLearningEvent(
+                        makam = chosenMakam,
+                        histogram = aligned,
+                        durationSec = segDurSec,
+                        weightMultiplier = weight,
+                        avgBiasKoma = seg.avgAbsDeviation,
+                        source = source
+                    )
+
+                    val prevEvents = learningEvents.value.filter { it.makamId == chosenMakam.id }
+                    val newCount = prevEvents.size + 1
+                    val newTotalSec = prevEvents.sumOf { it.durationSec } + segDurSec
+                    val newMin = (newTotalSec / 60.0).toInt().coerceAtLeast(1)
+                    val bonus = if (newTotalSec >= 300.0) " · Bu makamı artık daha iyi tanıyorum" else ""
+                    updatedMessages.add("${chosenMakam.ad} şablonun $newCount. kez güncellendi (toplam $newMin dk)$bonus")
+
+                    seg.copy(
+                        confirmedMakamId = chosenMakam.id,
+                        confirmedMakamName = chosenMakam.ad
+                    )
+                } else {
+                    seg
+                }
+            }
+
+            // Build & persist session summary in local Room DB (raw audio deleted unless toggled on)
+            val mainSeg = finalSegments.maxByOrNull { it.endMs - it.startMs } ?: finalSegments.first()
+            val primaryName = mainSeg.confirmedMakamName ?: mainSeg.detectedMakamName
+            val primaryId = mainSeg.confirmedMakamId ?: mainSeg.detectedMakamId
+
+            val entity = SessionEntity(
+                startedAtMs = fb.startedAtMs,
+                durationMs = fb.durationMs,
+                sourceType = fb.sourceType,
+                primaryMakamId = primaryId,
+                primaryMakamName = primaryName,
+                primaryTonicName = fb.primaryTonicName,
+                segmentsJson = JsonCodec.segmentsToJson(finalSegments),
+                modulationsJson = JsonCodec.modulationsToJson(fb.modulations),
+                histogramJson = JsonCodec.doubleArrayToJson(fb.sessionHistogram),
+                avgAbsDeviation = fb.avgAbsDeviation,
+                savedAudioPath = if (settings.value.saveRawAudio) fb.savedAudioPath else null
+            )
+            repository.saveSession(entity)
+
+            val usedKomas = extractTopUsedKomas(fb.sessionHistogram)
+            _lastSummary.value = SessionSummaryUi(
+                primaryMakamName = primaryName,
+                primaryTonicName = fb.primaryTonicName,
+                durationMs = fb.durationMs,
+                segments = finalSegments,
+                modulations = fb.modulations,
+                avgAbsDeviation = fb.avgAbsDeviation,
+                usedKomaClasses = usedKomas,
+                sessionHistogram = fb.sessionHistogram
+            )
+
+            if (updatedMessages.isNotEmpty()) {
+                showToast(updatedMessages.last())
+            }
+        }
+    }
+
+    fun skipFeedback() {
+        val fb = _pendingFeedback.value ?: return
+        _pendingFeedback.value = null
+        // Delete raw audio if privacy toggle is off
+        if (!settings.value.saveRawAudio && fb.savedAudioPath != null) {
+            try { File(fb.savedAudioPath).delete() } catch (_: Exception) {}
+        }
+        // Save session summary without affecting personal learning templates!
+        val mainSeg = fb.segments.maxByOrNull { it.endMs - it.startMs } ?: fb.segments.first()
+        viewModelScope.launch {
+            repository.saveSession(
+                SessionEntity(
+                    startedAtMs = fb.startedAtMs,
+                    durationMs = fb.durationMs,
+                    sourceType = fb.sourceType,
+                    primaryMakamId = mainSeg.detectedMakamId,
+                    primaryMakamName = mainSeg.detectedMakamName,
+                    primaryTonicName = fb.primaryTonicName,
+                    segmentsJson = JsonCodec.segmentsToJson(fb.segments),
+                    modulationsJson = JsonCodec.modulationsToJson(fb.modulations),
+                    histogramJson = JsonCodec.doubleArrayToJson(fb.sessionHistogram),
+                    avgAbsDeviation = fb.avgAbsDeviation,
+                    savedAudioPath = if (settings.value.saveRawAudio) fb.savedAudioPath else null
+                )
+            )
+            _lastSummary.value = SessionSummaryUi(
+                primaryMakamName = mainSeg.detectedMakamName,
+                primaryTonicName = fb.primaryTonicName,
+                durationMs = fb.durationMs,
+                segments = fb.segments,
+                modulations = fb.modulations,
+                avgAbsDeviation = fb.avgAbsDeviation,
+                usedKomaClasses = extractTopUsedKomas(fb.sessionHistogram),
+                sessionHistogram = fb.sessionHistogram
+            )
+        }
+    }
+
+    fun dismissSummary() {
+        _lastSummary.value = null
+    }
+
+    fun createNewCustomMakam(name: String, onCreated: (Makam) -> Unit) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val created = repository.createCustomMakam(name)
+            onCreated(created)
+            showToast("${created.ad} eklendi (kişisel şablonla başlayacak)")
+        }
+    }
+
+    fun saveMakam(makam: Makam) {
+        viewModelScope.launch {
+            repository.saveMakam(makam)
+            showToast("${makam.ad} güncellendi")
+        }
+    }
+
+    fun deleteCustomMakam(id: String) {
+        viewModelScope.launch {
+            repository.deleteCustomMakam(id)
+            showToast("Kişisel makam silindi")
+        }
+    }
+
+    fun resetDefaultMakams() {
+        viewModelScope.launch {
+            repository.resetDefaultMakams()
+            showToast("Varsayılan 20 makam geri yüklendi")
+        }
+    }
+
+    fun deleteLearningEventWithUndo(event: LearningEventEntity) {
+        viewModelScope.launch {
+            repository.deleteLearningEvent(event.id)
+            _liveState.update { it.copy(pendingUndoEvent = event, statusToast = "${event.makamName} kaydı silindi") }
+        }
+    }
+
+    fun undoDeleteLearningEvent() {
+        val ev = _liveState.value.pendingUndoEvent ?: return
+        viewModelScope.launch {
+            repository.restoreLearningEvent(ev)
+            _liveState.update { it.copy(pendingUndoEvent = null, statusToast = "${ev.makamName} kaydı geri alındı") }
+        }
+    }
+
+    fun clearAllLearning() {
+        viewModelScope.launch {
+            repository.clearAllLearning()
+            showToast("Tüm kişisel şablonlar sıfırlandı")
+        }
+    }
+
+    fun deleteSession(session: SessionEntity) {
+        viewModelScope.launch {
+            repository.deleteSession(session)
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        prefs.update(transform)
+    }
+
+    fun resetCalibration() {
+        prefs.resetCalibration()
+        showToast("Ses kalibrasyonu sıfırlandı")
+    }
+
+    fun exportMakamsJson(): String = JsonCodec.makamsToJson(makams.value)
+
+    fun importMakamsJson(json: String) {
+        viewModelScope.launch {
+            try {
+                val count = repository.importMakamsFromJson(json)
+                showToast("$count makam başarıyla içe aktarıldı")
+            } catch (e: Exception) {
+                showToast("JSON içe aktarma hatası: geçersiz biçim")
+            }
+        }
+    }
+
+    fun exportLearningJson(): String = repository.exportLearningTemplatesToJson(
+        personalTemplates.value,
+        learningEvents.value
+    )
+
+    fun exportSessionsJson(): String = repository.exportSessionsToJson(sessions.value)
+
+    fun clearToast() {
+        _liveState.update { it.copy(statusToast = null, pendingUndoEvent = null) }
+    }
+
+    fun clearError() {
+        _liveState.update { it.copy(errorMessage = null) }
+    }
+
+    private fun showToast(msg: String) {
+        _liveState.update { it.copy(statusToast = msg) }
+    }
+
+    private fun extractTopUsedKomas(hist: DoubleArray): List<Int> {
+        val komaEnergy = DoubleArray(KomaSystem.KOMAS_PER_OCTAVE)
+        for (b in hist.indices) {
+            komaEnergy[(b / 2) % KomaSystem.KOMAS_PER_OCTAVE] += hist[b]
+        }
+        val peak = komaEnergy.maxOrNull() ?: 0.0
+        if (peak < 1e-6) return emptyList()
+        return komaEnergy.indices
+            .filter { komaEnergy[it] >= peak * 0.20 }
+            .sorted()
+    }
+
+    private fun shiftHistogram(src: DoubleArray, shiftBins: Int): DoubleArray {
+        val out = DoubleArray(src.size)
+        for (i in out.indices) {
+            out[i] = src[(i + shiftBins) % src.size]
+        }
+        return out
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        activeJob?.cancel()
+    }
+}

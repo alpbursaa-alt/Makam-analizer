@@ -1,0 +1,229 @@
+package com.example.audio
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
+import com.example.dsp.KomaSystem
+import com.example.dsp.PitchFrame
+import com.example.dsp.PitchTracker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/**
+ * Raw microphone capture using UNPROCESSED (fallback VOICE_RECOGNITION / MIC)
+ * with AcousticEchoCanceler, NoiseSuppressor, and AutomaticGainControl explicitly disabled.
+ * Optionally writes a local WAV recording only when user enables "Kayıtları sakla".
+ */
+class AudioEngine(private val context: Context) {
+
+    data class MicSessionResult(
+        val savedAudioPath: String? = null
+    )
+
+    @Volatile
+    var lastSavedAudioPath: String? = null
+        private set
+
+    @Volatile
+    var activeSampleRate: Int = PitchTracker.TARGET_SAMPLE_RATE
+        private set
+
+    @SuppressLint("MissingPermission")
+    fun capturePitchStream(
+        confidenceThresholdProvider: () -> Double,
+        voiceRangeProvider: () -> KomaSystem.VoiceRange,
+        saveRawAudio: Boolean
+    ): Flow<PitchFrame> = flow {
+        val sampleRate = PitchTracker.TARGET_SAMPLE_RATE
+        activeSampleRate = sampleRate
+        val channelConfig = AudioFormat.CHANNEL_IN_MONO
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
+
+        val minBufBytes = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
+            .coerceAtLeast(PitchTracker.FRAME_SIZE * 4)
+
+        val audioRecord = createRawAudioRecord(sampleRate, channelConfig, encoding, minBufBytes)
+            ?: throw IllegalStateException("Mikrofon başlatılamadı. Lütfen izinleri ve cihazı kontrol edin.")
+
+        // Explicitly disable voice processing effects if attached to session
+        val sessionId = audioRecord.audioSessionId
+        var aec: AcousticEchoCanceler? = null
+        var ns: NoiseSuppressor? = null
+        var agc: AutomaticGainControl? = null
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                aec = AcousticEchoCanceler.create(sessionId)?.apply { enabled = false }
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                ns = NoiseSuppressor.create(sessionId)?.apply { enabled = false }
+            }
+            if (AutomaticGainControl.isAvailable()) {
+                agc = AutomaticGainControl.create(sessionId)?.apply { enabled = false }
+            }
+        } catch (_: Exception) {
+            // Some emulators/devices disallow querying effects; raw source still applies.
+        }
+
+        val wavFile: File? = if (saveRawAudio) {
+            val dir = File(context.filesDir, "recordings").apply { mkdirs() }
+            File(dir, "icra_${System.currentTimeMillis()}.wav")
+        } else {
+            null
+        }
+        lastSavedAudioPath = wavFile?.absolutePath
+        val wavOut = wavFile?.let { f ->
+            FileOutputStream(f).also { out ->
+                out.write(ByteArray(44)) // reserve WAV header
+            }
+        }
+        var totalPcmBytesWritten = 0L
+
+        val tracker = PitchTracker(sampleRate)
+        val readShorts = ShortArray(PitchTracker.HOP_SIZE * 2)
+        val ringBuffer = FloatArray(PitchTracker.FRAME_SIZE * 4)
+        var ringWrite = 0
+        var samplesSinceHop = 0
+        var totalSamples = 0L
+
+        try {
+            audioRecord.startRecording()
+            if (audioRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                throw IllegalStateException("Mikrofon kayda geçemedi.")
+            }
+
+            val linearFrame = FloatArray(PitchTracker.FRAME_SIZE)
+            while (currentCoroutineContext().isActive) {
+                val readCount = audioRecord.read(readShorts, 0, readShorts.size)
+                if (readCount <= 0) continue
+
+                if (wavOut != null) {
+                    val bb = ByteBuffer.allocate(readCount * 2).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until readCount) {
+                        bb.putShort(readShorts[i])
+                    }
+                    wavOut.write(bb.array())
+                    totalPcmBytesWritten += readCount * 2L
+                }
+
+                for (i in 0 until readCount) {
+                    val sample = readShorts[i] / 32768.0f
+                    ringBuffer[ringWrite] = sample
+                    ringWrite = (ringWrite + 1) % ringBuffer.size
+                    samplesSinceHop++
+                    totalSamples++
+
+                    if (samplesSinceHop >= PitchTracker.HOP_SIZE && totalSamples >= PitchTracker.FRAME_SIZE) {
+                        samplesSinceHop = 0
+                        // Copy latest FRAME_SIZE samples chronologically
+                        val startIdx = (ringWrite - PitchTracker.FRAME_SIZE + ringBuffer.size) % ringBuffer.size
+                        for (k in 0 until PitchTracker.FRAME_SIZE) {
+                            linearFrame[k] = ringBuffer[(startIdx + k) % ringBuffer.size]
+                        }
+                        val tsMs = (totalSamples * 1000L) / sampleRate
+                        val frame = tracker.processFrame(
+                            pcm = linearFrame,
+                            offset = 0,
+                            timestampMs = tsMs,
+                            confidenceThreshold = confidenceThresholdProvider(),
+                            voiceRange = voiceRangeProvider()
+                        )
+                        emit(frame)
+                    }
+                }
+            }
+        } finally {
+            try {
+                if (audioRecord.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                    audioRecord.stop()
+                }
+                audioRecord.release()
+            } catch (_: Exception) {
+            }
+            try {
+                aec?.release()
+                ns?.release()
+                agc?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                wavOut?.flush()
+                wavOut?.close()
+                if (wavFile != null && totalPcmBytesWritten > 0L) {
+                    writeWavHeader(wavFile, totalPcmBytesWritten, sampleRate, 1, 16)
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    @SuppressLint("MissingPermission")
+    private fun createRawAudioRecord(
+        sampleRate: Int,
+        channelConfig: Int,
+        encoding: Int,
+        minBufBytes: Int
+    ): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.UNPROCESSED,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            try {
+                val rec = AudioRecord(source, sampleRate, channelConfig, encoding, minBufBytes * 2)
+                if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    return rec
+                } else {
+                    rec.release()
+                }
+            } catch (_: Exception) {
+                // try next source
+            }
+        }
+        return null
+    }
+
+    private fun writeWavHeader(
+        file: File,
+        totalAudioLen: Long,
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int
+    ) {
+        val totalDataLen = totalAudioLen + 36
+        val byteRate = sampleRate * channels * bitsPerSample / 8L
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(totalDataLen.toInt())
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16)
+            putShort(1) // PCM
+            putShort(channels.toShort())
+            putInt(sampleRate)
+            putInt(byteRate.toInt())
+            putShort((channels * bitsPerSample / 8).toShort())
+            putShort(bitsPerSample.toShort())
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(totalAudioLen.toInt())
+        }
+        RandomAccessFile(file, "rw").use { raf ->
+            raf.seek(0)
+            raf.write(header.array())
+        }
+    }
+}

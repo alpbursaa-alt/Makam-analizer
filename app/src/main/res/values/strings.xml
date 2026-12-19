@@ -1,0 +1,53 @@
+<resources>
+    <string name="app_name">Makam</string>
+    <string name="app_subtitle">Arel-Ezgi-Uzdilek Canlı Analiz</string>
+
+    <!-- Navigation -->
+    <string name="nav_listen">Dinle</string>
+    <string name="nav_teach">Öğret</string>
+    <string name="nav_makams">Makamlar</string>
+    <string name="nav_history">Geçmiş</string>
+
+    <!-- Statuses -->
+    <string name="status_idle">Hazır · Mikrofon kapalı</string>
+    <string name="status_listening">Canlı dinleniyor</string>
+    <string name="status_analyzing_file">Dosya analiz ediliyor…</string>
+    <string name="status_main_makam">Ana makam</string>
+    <string name="status_mod_candidate">Geçki adayı</string>
+    <string name="status_mod_confirmed">Geçki onaylandı</string>
+    <string name="status_mod_return">Ana makama dönüş</string>
+
+    <!-- Permissions -->
+    <string name="mic_permission_title">Mikrofon İzni Gerekli</string>
+    <string name="mic_permission_desc">Canlı perde ve makam analizi cihazınızda tamamen çevrimdışı yapılır. Hiçbir ses sunucuya gönderilmez.</string>
+    <string name="mic_permission_grant">İzin Ver</string>
+
+    <!-- Actions -->
+    <string name="action_start_mic">Başlat</string>
+    <string name="action_stop">Durdur</string>
+    <string name="action_pick_file">Ses Dosyası</string>
+    <string name="action_correct">Doğru</string>
+    <string name="action_wrong_pick">Yanlış, listeden seçeyim</string>
+    <string name="action_skip">Atla</string>
+    <string name="action_save">Kaydet</string>
+    <string name="action_cancel">İptal</string>
+    <string name="action_undo">Geri Al</string>
+    <string name="action_delete">Sil</string>
+    <string name="action_export_json">JSON Dışa Aktar</string>
+    <string name="action_import_json">JSON İçe Aktar</string>
+
+    <!-- Learning -->
+    <string name="badge_well_known">Bu makamı artık daha iyi tanıyorum</string>
+    <string name="badge_needs_verify">Doğrulanmalı</string>
+    <string name="badge_custom_makam">Kişisel makam</string>
+
+    <!-- Content descriptions -->
+    <string name="cd_mic_button">Mikrofonu başlat veya durdur</string>
+    <string name="cd_file_button">Ses dosyası seç ve analiz et</string>
+    <string name="cd_tuner_gauge">53 komalı canlı perde ibresi</string>
+    <string name="cd_pitch_timeline">Zaman çizelgesinde perde ve makam bantları</string>
+    <string name="cd_edit_makam">Makamı düzenle</string>
+    <string name="cd_delete_item">Kaydı sil</string>
+    <string name="cd_search">Ara</string>
+    <string name="cd_close">Kapat</string>
+</resources>
