@@ -55,6 +55,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.AnalysisProfile
 import com.example.data.AppSettings
 import com.example.data.JsonCodec
 import com.example.data.PersonalTemplate
@@ -525,6 +526,23 @@ fun HistorySettingsScreen(
                                 onCheckedChange = { checked -> onUpdateSettings { it.copy(vibratoSmoothing = checked) } }
                             )
                         }
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text("Yumuşatma & Kararlılık Profili", style = MaterialTheme.typography.bodyMedium)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AnalysisProfile.entries.forEach { profile ->
+                                FilterChip(
+                                    selected = settings.analysisProfile == profile,
+                                    onClick = { onUpdateSettings { it.copy(analysisProfile = profile) } },
+                                    label = { Text(profile.label) },
+                                    modifier = Modifier.testTag("settings_profile_${profile.name.lowercase()}")
+                                )
+                            }
+                        }
+                        Text(
+                            text = "${settings.analysisProfile.shortDesc} · Kilitlenme ${settings.analysisProfile.initialWarmupMs / 1000.0} sn · Geçki ${settings.analysisProfile.modulationHoldMs / 1000.0} sn",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = DimSlateText
+                        )
                     }
                 }
 

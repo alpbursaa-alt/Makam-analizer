@@ -101,6 +101,7 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
     val view = LocalView.current
     var currentTab by remember { mutableStateOf(AppTab.LISTEN) }
     val liveState by vm.liveState.collectAsStateWithLifecycle()
+    val playbackState by vm.playbackState.collectAsStateWithLifecycle()
     val filePlayerState by vm.filePlayerState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val makams by vm.makams.collectAsStateWithLifecycle()
@@ -110,8 +111,11 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
     val pendingFeedback by vm.pendingFeedback.collectAsStateWithLifecycle()
     val lastSummary by vm.lastSummary.collectAsStateWithLifecycle()
 
-    // Keep screen awake during live performance, teaching, calibration, or drone playback
-    val shouldKeepAwake = liveState.mode != AnalysisMode.IDLE || liveState.isDroneActive || filePlayerState.isPlaying
+    // Keep screen awake during live performance, teaching, calibration, or drone/seyir playback
+    val shouldKeepAwake = liveState.mode != AnalysisMode.IDLE ||
+        playbackState.isDroneActive ||
+        playbackState.isPlayingSeyir ||
+        filePlayerState.isPlaying
     DisposableEffect(shouldKeepAwake) {
         view.keepScreenOn = shouldKeepAwake
         onDispose { view.keepScreenOn = false }
@@ -258,6 +262,9 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     personalTemplates = personalTemplates,
                     hasMicPermission = hasMicPermission,
                     engineLabel = engineBadge,
+                    activeInstrumentLabel = settings.synth.instrument.label,
+                    analysisProfile = settings.analysisProfile,
+                    onSelectAnalysisProfile = { vm.selectAnalysisProfile(it) },
                     onToggleMic = {
                         if (liveState.mode == AnalysisMode.LIVE_MIC || liveState.mode == AnalysisMode.FILE_ANALYSIS) {
                             vm.stopCurrentSession(openFeedback = true)
@@ -292,6 +299,18 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                 AppTab.MAKAMS -> MakamDbScreen(
                     makams = makams,
                     personalTemplates = personalTemplates,
+                    synthSettings = settings.synth,
+                    playbackState = playbackState,
+                    referenceA4Hz = settings.referenceA4Hz,
+                    ahenkOffsetKoma = settings.ahenk.offsetKoma,
+                    onSelectInstrument = { vm.selectInstrument(it) },
+                    onUpdateSynth = { vm.updateSynthSettings(it) },
+                    onStopSeyir = { vm.stopSampleSeyir() },
+                    onStartKeyboard = { vm.startKeyboard() },
+                    onStopKeyboard = { vm.stopKeyboard() },
+                    onKeyPress = { m, relKoma, isSlide -> vm.playKeyboardNote(m, relKoma, isSlide) },
+                    onKeyRelease = { relKoma -> vm.releaseKeyboardNote(relKoma) },
+                    onToggleDrone = { m -> vm.toggleDrone(m) },
                     onSaveMakam = { vm.saveMakam(it) },
                     onDeleteCustomMakam = { vm.deleteCustomMakam(it) },
                     onCreateCustomMakam = { name -> vm.createNewCustomMakam(name) {} },

@@ -24,6 +24,10 @@ class PreferencesManager(context: Context) {
 
         val engineName = prefs.getString("pitchEngineMode", PitchEngineMode.PYIN_FAST.name)
         val engineMode = PitchEngineMode.entries.find { it.name == engineName } ?: PitchEngineMode.PYIN_FAST
+        val profileName = prefs.getString("analysisProfile", AnalysisProfile.DENGELI.name)
+        val analysisProfile = AnalysisProfile.entries.find { it.name == profileName } ?: AnalysisProfile.DENGELI
+        val instName = prefs.getString("synthInstrument", InstrumentType.ARABESK_KEMAN.name)
+        val instrument = InstrumentType.entries.find { it.name == instName } ?: InstrumentType.ARABESK_KEMAN
         val perKomaJson = prefs.getString("perKomaBiasJson", null)
         val perKomaBias = if (perKomaJson != null) {
             JsonCodec.jsonToDoubleArray(perKomaJson, KomaSystem.KOMAS_PER_OCTAVE)
@@ -39,13 +43,21 @@ class PreferencesManager(context: Context) {
             longWindowSec = prefs.getFloat("longWindowSec", 24.0f).toDouble(),
             voiceRange = range,
             pitchEngineMode = engineMode,
+            analysisProfile = analysisProfile,
             vibratoSmoothing = prefs.getBoolean("vibratoSmoothing", true),
             saveRawAudio = prefs.getBoolean("saveRawAudio", false),
             calibrationBiasKoma = prefs.getFloat("calibrationBiasKoma", 0.0f).toDouble(),
             perKomaBias = perKomaBias,
             calibratedMinHz = prefs.getFloat("calibratedMinHz", 0.0f).toDouble(),
             calibratedMaxHz = prefs.getFloat("calibratedMaxHz", 0.0f).toDouble(),
-            isCalibrated = prefs.getBoolean("isCalibrated", false)
+            isCalibrated = prefs.getBoolean("isCalibrated", false),
+            synth = SynthSettings(
+                instrument = instrument,
+                tempoBpm = prefs.getInt("synthTempoBpm", 84).coerceIn(60, 150),
+                reverbAmount = prefs.getFloat("synthReverb", 0.42f).coerceIn(0f, 1f),
+                vibratoDepth = prefs.getFloat("synthVibrato", 0.65f).coerceIn(0f, 1f),
+                glissandoMs = prefs.getInt("synthGlissandoMs", 95).coerceIn(0, 240)
+            )
         )
     }
 
@@ -60,6 +72,7 @@ class PreferencesManager(context: Context) {
             putFloat("longWindowSec", next.longWindowSec.toFloat())
             putString("voiceRange", next.voiceRange.name)
             putString("pitchEngineMode", next.pitchEngineMode.name)
+            putString("analysisProfile", next.analysisProfile.name)
             putBoolean("vibratoSmoothing", next.vibratoSmoothing)
             putBoolean("saveRawAudio", next.saveRawAudio)
             putFloat("calibrationBiasKoma", next.calibrationBiasKoma.toFloat())
@@ -67,6 +80,11 @@ class PreferencesManager(context: Context) {
             putFloat("calibratedMinHz", next.calibratedMinHz.toFloat())
             putFloat("calibratedMaxHz", next.calibratedMaxHz.toFloat())
             putBoolean("isCalibrated", next.isCalibrated)
+            putString("synthInstrument", next.synth.instrument.name)
+            putInt("synthTempoBpm", next.synth.tempoBpm)
+            putFloat("synthReverb", next.synth.reverbAmount)
+            putFloat("synthVibrato", next.synth.vibratoDepth)
+            putInt("synthGlissandoMs", next.synth.glissandoMs)
             apply()
         }
     }

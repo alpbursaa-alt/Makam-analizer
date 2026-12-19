@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -68,6 +69,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.audio.FilePlayerState
+import com.example.data.AnalysisProfile
 import com.example.data.FeedEntry
 import com.example.data.Makam
 import com.example.data.ModulationPhase
@@ -100,6 +102,9 @@ fun ListenScreen(
     personalTemplates: Map<String, PersonalTemplate>,
     hasMicPermission: Boolean,
     engineLabel: String,
+    activeInstrumentLabel: String,
+    analysisProfile: AnalysisProfile,
+    onSelectAnalysisProfile: (AnalysisProfile) -> Unit,
     onToggleMic: () -> Unit,
     onPickFile: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -155,6 +160,39 @@ fun ListenScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = IznikTurquoise,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // 1A. Compact 3-mode analysis profile selector (Hızlı / Dengeli / Oturaklı)
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    AnalysisProfile.entries.forEach { profile ->
+                        val selected = analysisProfile == profile
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onSelectAnalysisProfile(profile) },
+                            label = {
+                                Text(
+                                    text = profile.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                    ),
+                                    maxLines = 1
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = BrassGoldContainer,
+                                selectedLabelColor = BrassGold
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("profile_chip_${profile.name.lowercase()}")
                         )
                     }
                 }
@@ -308,14 +346,20 @@ fun ListenScreen(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Big fading Makam Name + Confidence %
+                    val isWarmingUp = isActive && activeMakam == null && state.modulation.isWarmingUp
+                    val animatedHeroPct by animateIntAsState(
+                        targetValue = state.modulation.activeConfidence,
+                        animationSpec = tween(durationMillis = 280),
+                        label = "hero_conf"
+                    )
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Bottom,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         AnimatedContent(
-                            targetState = activeMakam?.ad ?: if (isActive) "Analiz ediliyor…" else "Makam",
+                            targetState = activeMakam?.ad ?: if (isWarmingUp) "Dinleniyor…" else if (isActive) "Analiz ediliyor…" else "Makam",
                             transitionSpec = { fadeIn(tween(380)) togetherWith fadeOut(tween(240)) },
                             label = "makam_title",
                             modifier = Modifier.weight(1f)
@@ -331,12 +375,21 @@ fun ListenScreen(
 
                         if (activeMakam != null) {
                             Text(
-                                text = "%${state.modulation.activeConfidence}",
+                                text = "%$animatedHeroPct",
                                 style = MaterialTheme.typography.headlineLarge.copy(
                                     fontFamily = MaterialTheme.typography.labelMedium.fontFamily,
                                     color = BrassGold
                                 ),
                                 modifier = Modifier.padding(start = 8.dp, bottom = 4.dp)
+                            )
+                        } else if (isWarmingUp) {
+                            Text(
+                                text = "%${(state.modulation.warmupProgress * 100).toInt()}",
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontFamily = MaterialTheme.typography.labelMedium.fontFamily,
+                                    color = IznikTurquoise
+                                ),
+                                modifier = Modifier.padding(start = 8.dp, bottom = 6.dp)
                             )
                         }
                     }
@@ -344,14 +397,27 @@ fun ListenScreen(
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Text(
-                        text = if (activeMakam != null) {
-                            "${activeMakam.ad}, karar ${state.modulation.activeTonicName} · ${seyirLabel(activeMakam.seyir)}"
-                        } else {
-                            "Mikrofonu başlatın veya yerel ses dosyası seçin. Tüm analiz cihazınızda kalır."
+                        text = when {
+                            activeMakam != null -> "${activeMakam.ad}, karar ${state.modulation.activeTonicName} · ${seyirLabel(activeMakam.seyir)}"
+                            isWarmingUp -> "İlk makam kilitlemesi için kararlı ses biriktiriliyor (${analysisProfile.label} mod)…"
+                            else -> "Mikrofonu başlatın veya yerel ses dosyası seçin. Tüm analiz cihazınızda kalır."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MutedStoneText
                     )
+
+                    if (isWarmingUp) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        LinearProgressIndicator(
+                            progress = { state.modulation.warmupProgress.coerceIn(0f, 1f) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(99.dp)),
+                            color = IznikTurquoise,
+                            trackColor = ObsidianSurfaceHigh
+                        )
+                    }
 
                     // Modulation banner & hysteresis progress bar
                     AnimatedVisibility(visible = state.modulation.bannerMessage != null) {
@@ -411,6 +477,11 @@ fun ListenScreen(
                         ) {
                             state.topCandidates.forEachIndexed { idx, cand ->
                                 val isWinner = idx == 0
+                                val smoothPct by animateIntAsState(
+                                    targetValue = cand.confidencePercent,
+                                    animationSpec = tween(durationMillis = 260),
+                                    label = "cand_pct_${cand.makam.id}"
+                                )
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
@@ -433,7 +504,7 @@ fun ListenScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "%${cand.confidencePercent} · ${cand.tonicName}",
+                                        text = "%$smoothPct · ${cand.tonicName}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MutedStoneText,
                                         maxLines = 1,
@@ -491,7 +562,7 @@ fun ListenScreen(
                             },
                             label = {
                                 Text(
-                                    text = if (state.isPlayingSeyir) "Durdur" else "${demoMakam.ad} Örnek Seyir",
+                                    text = if (state.isPlayingSeyir) "Durdur" else "${demoMakam.ad} · $activeInstrumentLabel",
                                     style = MaterialTheme.typography.labelLarge,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis

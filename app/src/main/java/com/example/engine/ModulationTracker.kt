@@ -1,5 +1,6 @@
 package com.example.engine
 
+import com.example.data.AnalysisProfile
 import com.example.data.FeedEntry
 import com.example.data.MakamCandidate
 import com.example.data.ModulationPhase
@@ -22,7 +23,9 @@ import java.util.UUID
  */
 class ModulationTracker(
     private val minHoldMs: Long = 6500L,
-    private val minLeadMarginPercent: Double = 15.0
+    private val minLeadMarginPercent: Double = 15.0,
+    private val initialWarmupMs: Long = 0L,
+    private val graceDropMs: Long = 1400L
 ) {
     private var initialMakamId: String? = null
     private var activeCandidate: MakamCandidate? = null
@@ -32,8 +35,11 @@ class ModulationTracker(
     private var activeSegmentConfSum = 0L
     private var activeSegmentFrames = 0L
 
+    private var warmupStartMs: Long = -1L
+    private var lastUpdateTsMs: Long = -1L
     private var pendingCandidate: MakamCandidate? = null
-    private var pendingStartMs: Long = -1L
+    private var pendingAccumMs: Long = 0L
+    private var pendingMissStartMs: Long = -1L
     private var confirmedBannerUntilMs: Long = -1L
     private var lastBannerMessage: String? = null
     private var lastPhase: ModulationPhase = ModulationPhase.ANA_MAKAM
@@ -52,8 +58,11 @@ class ModulationTracker(
         activeSegmentDevSum = 0.0
         activeSegmentConfSum = 0L
         activeSegmentFrames = 0L
+        warmupStartMs = -1L
+        lastUpdateTsMs = -1L
         pendingCandidate = null
-        pendingStartMs = -1L
+        pendingAccumMs = 0L
+        pendingMissStartMs = -1L
         confirmedBannerUntilMs = -1L
         lastBannerMessage = null
         lastPhase = ModulationPhase.ANA_MAKAM
@@ -75,17 +84,43 @@ class ModulationTracker(
         timestampMs: Long,
         longTop: List<MakamCandidate>,
         shortTop: List<MakamCandidate>,
-        shortHistogram: DoubleArray
+        shortHistogram: DoubleArray,
+        profile: AnalysisProfile? = null,
+        longEnergy: Double = Double.MAX_VALUE
     ): ModulationSnapshot {
+        val holdMs = profile?.modulationHoldMs ?: minHoldMs
+        val leadMargin = profile?.modulationLeadPercent ?: minLeadMarginPercent
+        val warmupTargetMs = profile?.initialWarmupMs ?: initialWarmupMs
+        val warmupEnergyTarget = profile?.warmupMinEnergy ?: 0.0
+        val graceMs = profile?.modulationGraceMs ?: graceDropMs
+
+        val dtMs = if (lastUpdateTsMs >= 0L) (timestampMs - lastUpdateTsMs).coerceIn(0L, 5000L) else 0L
+        lastUpdateTsMs = timestampMs
+
         val bestLong = longTop.firstOrNull()
         val bestShort = shortTop.firstOrNull()
 
         if (bestLong == null && bestShort == null) {
-            return buildSnapshot(timestampMs, 0f)
+            return buildSnapshot(timestampMs, 0f, isWarmingUp = activeCandidate == null && warmupTargetMs > 0L, warmupProgress = 0f)
         }
 
-        // First stable makam locks in as ANA_MAKAM
+        // First stable makam locks in only after warm-up duration & acoustic energy accumulate
         if (activeCandidate == null) {
+            if (warmupStartMs < 0L) warmupStartMs = timestampMs
+            val elapsedWarmup = (timestampMs - warmupStartMs).coerceAtLeast(0L)
+            val timeFrac = if (warmupTargetMs > 0L) (elapsedWarmup.toFloat() / warmupTargetMs.toFloat()).coerceIn(0f, 1f) else 1f
+            val energyFrac = if (warmupEnergyTarget > 0.0) (longEnergy / warmupEnergyTarget).toFloat().coerceIn(0f, 1f) else 1f
+            val warmupProg = minOf(timeFrac, energyFrac)
+
+            if (elapsedWarmup < warmupTargetMs || longEnergy < warmupEnergyTarget) {
+                return buildSnapshot(
+                    timestampMs = timestampMs,
+                    candidateProgress = 0f,
+                    isWarmingUp = true,
+                    warmupProgress = warmupProg
+                )
+            }
+
             val first = bestLong ?: bestShort!!
             activeCandidate = first
             initialMakamId = first.makam.id
@@ -97,7 +132,7 @@ class ModulationTracker(
                 FeedEntry.Kind.SEYIR
             )
             lastSeyirLogMs = timestampMs
-            return buildSnapshot(timestampMs, 0f)
+            return buildSnapshot(timestampMs, 0f, isWarmingUp = false, warmupProgress = 1f)
         }
 
         val current = activeCandidate!!
@@ -106,7 +141,7 @@ class ModulationTracker(
             activeCandidate = it
         }
 
-        // Evaluate potential modulation using the short (~4s) window for responsiveness
+        // Evaluate potential modulation using the short window for responsiveness
         val challenger = bestShort ?: bestLong!!
         val currentShortScore = shortTop.find { it.makam.id == current.makam.id }?.score
             ?: longTop.find { it.makam.id == current.makam.id }?.score
@@ -119,18 +154,19 @@ class ModulationTracker(
         }
 
         val isDifferentMakam = challenger.makam.id != current.makam.id
-        val exceedsMargin = isDifferentMakam && leadPercent >= minLeadMarginPercent
+        val exceedsMargin = isDifferentMakam && leadPercent >= leadMargin
         val distinctiveHeard = hasDistinctivePitch(challenger, shortHistogram)
 
         var candidateProgress = 0f
 
         if (exceedsMargin) {
+            pendingMissStartMs = -1L
             if (pendingCandidate?.makam?.id == challenger.makam.id) {
-                val elapsed = (timestampMs - pendingStartMs).coerceAtLeast(0L)
-                candidateProgress = (elapsed.toFloat() / minHoldMs.toFloat()).coerceIn(0f, 1f)
+                pendingAccumMs = (pendingAccumMs + dtMs).coerceAtMost(holdMs)
+                pendingCandidate = challenger
+                candidateProgress = (pendingAccumMs.toFloat() / holdMs.toFloat()).coerceIn(0f, 1f)
 
-                // Confirm modulation once hysteresis duration AND distinctive pitch condition pass
-                if (elapsed >= minHoldMs && distinctiveHeard) {
+                if (pendingAccumMs >= holdMs && distinctiveHeard) {
                     confirmModulation(timestampMs, current, challenger)
                 } else {
                     lastPhase = ModulationPhase.GECKI_ADAYI
@@ -138,16 +174,33 @@ class ModulationTracker(
                 }
             } else {
                 pendingCandidate = challenger
-                pendingStartMs = timestampMs
+                pendingAccumMs = dtMs.coerceAtLeast(180L).coerceAtMost(holdMs)
                 lastPhase = ModulationPhase.GECKI_ADAYI
                 lastBannerMessage = "Geçki adayı: ${challenger.makam.ad}"
-                candidateProgress = 0.05f
+                candidateProgress = (pendingAccumMs.toFloat() / holdMs.toFloat()).coerceIn(0.04f, 1f)
             }
         } else {
-            // Clear candidate when challenger fades (anti-jitter!)
-            pendingCandidate = null
-            pendingStartMs = -1L
-            if (timestampMs >= confirmedBannerUntilMs) {
+            // Leaky-bucket grace period: tolerate short dips/breaths instead of instant reset
+            val existing = pendingCandidate
+            if (existing != null) {
+                if (pendingMissStartMs < 0L) pendingMissStartMs = timestampMs
+                val missElapsed = (timestampMs - pendingMissStartMs).coerceAtLeast(0L)
+                pendingAccumMs = (pendingAccumMs - (dtMs / 2L)).coerceAtLeast(0L)
+
+                if (missElapsed < graceMs && pendingAccumMs > 0L) {
+                    candidateProgress = (pendingAccumMs.toFloat() / holdMs.toFloat()).coerceIn(0f, 1f)
+                    lastPhase = ModulationPhase.GECKI_ADAYI
+                    lastBannerMessage = "Geçki adayı: ${existing.makam.ad} (%${existing.confidencePercent})"
+                } else {
+                    pendingCandidate = null
+                    pendingAccumMs = 0L
+                    pendingMissStartMs = -1L
+                    if (timestampMs >= confirmedBannerUntilMs) {
+                        lastPhase = ModulationPhase.ANA_MAKAM
+                        lastBannerMessage = null
+                    }
+                }
+            } else if (timestampMs >= confirmedBannerUntilMs) {
                 lastPhase = ModulationPhase.ANA_MAKAM
                 lastBannerMessage = null
                 if (timestampMs - lastSeyirLogMs >= 16_000L) {
@@ -161,7 +214,7 @@ class ModulationTracker(
             }
         }
 
-        return buildSnapshot(timestampMs, candidateProgress)
+        return buildSnapshot(timestampMs, candidateProgress, isWarmingUp = false, warmupProgress = 1f)
     }
 
     private fun confirmModulation(
@@ -204,7 +257,8 @@ class ModulationTracker(
 
         activeCandidate = to
         pendingCandidate = null
-        pendingStartMs = -1L
+        pendingAccumMs = 0L
+        pendingMissStartMs = -1L
         confirmedBannerUntilMs = timestampMs + 5000L
         lastPhase = if (isReturn) ModulationPhase.DONUS else ModulationPhase.GECKI_ONAYLANDI
         lastBannerMessage = if (isReturn) {
@@ -278,7 +332,12 @@ class ModulationTracker(
         if (feedEntries.size > 40) feedEntries.removeAt(feedEntries.lastIndex)
     }
 
-    private fun buildSnapshot(timestampMs: Long, candidateProgress: Float): ModulationSnapshot {
+    private fun buildSnapshot(
+        timestampMs: Long,
+        candidateProgress: Float,
+        isWarmingUp: Boolean = false,
+        warmupProgress: Float = 1f
+    ): ModulationSnapshot {
         val act = activeCandidate
         val pend = pendingCandidate
         return ModulationSnapshot(
@@ -291,7 +350,9 @@ class ModulationTracker(
             candidateTonicName = pend?.tonicName,
             candidateProgress = candidateProgress,
             bannerMessage = if (lastPhase != ModulationPhase.ANA_MAKAM || timestampMs < confirmedBannerUntilMs) lastBannerMessage else null,
-            initialMakamId = initialMakamId
+            initialMakamId = initialMakamId,
+            isWarmingUp = isWarmingUp,
+            warmupProgress = warmupProgress
         )
     }
 }

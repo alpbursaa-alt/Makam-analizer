@@ -34,6 +34,7 @@ class AudioFileDecoder(private val context: Context) {
         voiceRange: KomaSystem.VoiceRange,
         engineMode: com.example.data.PitchEngineMode = com.example.data.PitchEngineMode.PYIN_FAST,
         vibratoSmoothing: Boolean = true,
+        analysisProfile: com.example.data.AnalysisProfile = com.example.data.AnalysisProfile.DENGELI,
         onProgress: suspend (DecodeProgress) -> Unit
     ): Long = withContext(Dispatchers.Default) {
         val extractor = MediaExtractor()
@@ -169,7 +170,8 @@ class AudioFileDecoder(private val context: Context) {
                                 confidenceThreshold = confidenceThreshold,
                                 voiceRange = voiceRange,
                                 engineMode = engineMode,
-                                vibratoSmoothing = vibratoSmoothing
+                                vibratoSmoothing = vibratoSmoothing,
+                                profile = analysisProfile
                             )
                             readCursor += PitchTracker.HOP_SIZE
                             totalTargetSamples += PitchTracker.HOP_SIZE

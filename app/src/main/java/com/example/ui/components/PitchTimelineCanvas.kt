@@ -220,7 +220,7 @@ fun PitchTimelineCanvas(
                 }
             }
 
-            // 4. Pitch trace
+            // 4. Smooth cubic Bézier pitch trace (with clean breaks at silences & octave wraps)
             if (points.isEmpty()) {
                 val emptyText = "Okumaya başladığınızda perde çizgisi ve makam rehberi burada akar."
                 val measured = textMeasurer.measure(emptyText, emptyTextStyle)
@@ -232,41 +232,79 @@ fun PitchTimelineCanvas(
                     )
                 )
             } else {
-                val path = Path()
-                var started = false
-                var prevWrapped = -100.0
-                for (i in points.indices) {
-                    val p = points[i]
-                    val x = leftMargin + (if (points.size > 1) i.toFloat() / (points.size - 1) else 1f) * chartW
-                    val wrapped = ((p.continuousKoma % 53.0) + 53.0) % 53.0
-                    val y = yForKoma(wrapped)
-
-                    if (!started || abs(wrapped - prevWrapped) > 16.0) {
-                        path.moveTo(x, y)
-                        started = true
-                    } else {
-                        path.lineTo(x, y)
+                // Build smoothed octave-wrapped koma series without smearing across gaps/wraps
+                val n = points.size
+                val wrappedArr = DoubleArray(n) { ((points[it].continuousKoma % 53.0) + 53.0) % 53.0 }
+                val xs = FloatArray(n) { i ->
+                    leftMargin + (if (n > 1) i.toFloat() / (n - 1) else 1f) * chartW
+                }
+                val ys = FloatArray(n)
+                for (i in 0 until n) {
+                    val c = wrappedArr[i]
+                    val prevOk = i > 0 &&
+                        (points[i].timeMs - points[i - 1].timeMs) <= 420L &&
+                        abs(c - wrappedArr[i - 1]) <= 16.0
+                    val nextOk = i < n - 1 &&
+                        (points[i + 1].timeMs - points[i].timeMs) <= 420L &&
+                        abs(wrappedArr[i + 1] - c) <= 16.0
+                    val smoothedKoma = when {
+                        prevOk && nextOk -> wrappedArr[i - 1] * 0.22 + c * 0.56 + wrappedArr[i + 1] * 0.22
+                        prevOk -> wrappedArr[i - 1] * 0.30 + c * 0.70
+                        nextOk -> c * 0.70 + wrappedArr[i + 1] * 0.30
+                        else -> c
                     }
-                    prevWrapped = wrapped
+                    ys[i] = yForKoma(smoothedKoma)
+                }
+
+                // Split into continuous segments and connect using smooth Catmull-Rom cubic curves
+                val path = Path()
+                var segStart = 0
+                while (segStart < n) {
+                    var segEnd = segStart
+                    while (segEnd + 1 < n) {
+                        val gapMs = points[segEnd + 1].timeMs - points[segEnd].timeMs
+                        val jumpK = abs(wrappedArr[segEnd + 1] - wrappedArr[segEnd])
+                        if (gapMs > 420L || jumpK > 16.0) break
+                        segEnd++
+                    }
+
+                    path.moveTo(xs[segStart], ys[segStart])
+                    if (segEnd == segStart + 1) {
+                        path.lineTo(xs[segEnd], ys[segEnd])
+                    } else {
+                        for (i in segStart until segEnd) {
+                            val i0 = (i - 1).coerceAtLeast(segStart)
+                            val i1 = i
+                            val i2 = i + 1
+                            val i3 = (i + 2).coerceAtMost(segEnd)
+                            val tension = 0.22f
+                            val cp1x = xs[i1] + (xs[i2] - xs[i0]) * tension
+                            val cp1y = (ys[i1] + (ys[i2] - ys[i0]) * tension).coerceIn(topPad, topPad + chartH)
+                            val cp2x = xs[i2] - (xs[i3] - xs[i1]) * tension
+                            val cp2y = (ys[i2] - (ys[i3] - ys[i1]) * tension).coerceIn(topPad, topPad + chartH)
+                            path.cubicTo(cp1x, cp1y, cp2x, cp2y, xs[i2], ys[i2])
+                        }
+                    }
+                    segStart = segEnd + 1
                 }
 
                 drawPath(
                     path = path,
-                    color = BrassGold.copy(alpha = 0.24f),
-                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    color = BrassGold.copy(alpha = 0.22f),
+                    style = Stroke(width = 6.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
                 drawPath(
                     path = path,
                     color = BrassGold,
-                    style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
 
                 val last = points.last()
-                val lastX = leftMargin + chartW
-                val lastY = yForKoma(last.continuousKoma)
+                val lastX = xs[n - 1]
+                val lastY = ys[n - 1]
                 val headColor = runCatching { Color(last.colorHex.toColorInt()) }.getOrDefault(BrassGold)
-                drawCircle(color = headColor.copy(alpha = 0.30f), radius = 9.dp.toPx(), center = Offset(lastX, lastY))
-                drawCircle(color = headColor, radius = 4.2.dp.toPx(), center = Offset(lastX, lastY))
+                drawCircle(color = headColor.copy(alpha = 0.28f), radius = 10.dp.toPx(), center = Offset(lastX, lastY))
+                drawCircle(color = headColor, radius = 4.4.dp.toPx(), center = Offset(lastX, lastY))
             }
 
             // 5. Synchronized file playback cursor

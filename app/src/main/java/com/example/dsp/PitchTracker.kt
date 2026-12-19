@@ -1,5 +1,6 @@
 package com.example.dsp
 
+import com.example.data.AnalysisProfile
 import com.example.data.PitchEngineMode
 import kotlin.math.abs
 import kotlin.math.exp
@@ -40,14 +41,16 @@ class PitchTracker(
 
     private val diffBuffer = DoubleArray(FRAME_SIZE / 2)
     private val cmndBuffer = DoubleArray(FRAME_SIZE / 2)
-    private val recentFreqs = ArrayDeque<Double>(MEDIAN_WINDOW + 1)
+    private val recentFreqs = ArrayDeque<Double>(12)
     private var lastValidFreq: Double = 0.0
     private var smoothedLogFreq: Double = Double.NaN
+    private var lastVoicedTimestampMs: Long = -1L
 
     fun reset() {
         recentFreqs.clear()
         lastValidFreq = 0.0
         smoothedLogFreq = Double.NaN
+        lastVoicedTimestampMs = -1L
     }
 
     fun processFrame(
@@ -57,7 +60,8 @@ class PitchTracker(
         confidenceThreshold: Double = 0.70,
         voiceRange: KomaSystem.VoiceRange = KomaSystem.VoiceRange.ALL,
         engineMode: PitchEngineMode = PitchEngineMode.PYIN_FAST,
-        vibratoSmoothing: Boolean = true
+        vibratoSmoothing: Boolean = true,
+        profile: AnalysisProfile = AnalysisProfile.DENGELI
     ): PitchFrame {
         // 1. RMS energy, clipping & breath/noise gate
         var sumSq = 0.0
@@ -186,7 +190,14 @@ class PitchTracker(
             return PitchFrame(timestampMs, rawFreq, confidence, rmsDb, isVoiced = false, isNoisy = isNoisy)
         }
 
-        // 6. Continuity + median filter octave jump suppression
+        // 6. Reset stale continuity memory after silence so new phrases don't snap to an old octave
+        if (lastVoicedTimestampMs >= 0L && (timestampMs - lastVoicedTimestampMs) > profile.silenceResetMs) {
+            recentFreqs.clear()
+            lastValidFreq = 0.0
+            smoothedLogFreq = Double.NaN
+        }
+
+        // Continuity + profile-sized median filter octave jump suppression
         var correctedFreq = rawFreq
         if (lastValidFreq > 0.0) {
             val ratio = rawFreq / lastValidFreq
@@ -198,30 +209,36 @@ class PitchTracker(
         }
 
         recentFreqs.addLast(correctedFreq)
-        if (recentFreqs.size > MEDIAN_WINDOW) {
+        val targetMedianWin = profile.medianWindow.coerceIn(MEDIAN_WINDOW, 11)
+        while (recentFreqs.size > targetMedianWin) {
             recentFreqs.removeFirst()
         }
         val medianFreq = if (recentFreqs.size >= 3) {
             val sorted = recentFreqs.sorted()
             val med = sorted[sorted.size / 2]
-            if (abs(ln(correctedFreq / med) / ln(2.0)) > 0.85) med else correctedFreq
+            if (abs(ln(correctedFreq / med) / ln(2.0)) > 0.45) med else correctedFreq
         } else {
             correctedFreq
         }
 
-        // 7. Optional vibrato / ornamentation smoothing in log-frequency space
+        // 7. Adaptive vibrato / ornamentation smoothing in log-frequency space
         val finalFreq = if (vibratoSmoothing) {
             val logF = ln(medianFreq)
             if (smoothedLogFreq.isNaN()) {
                 smoothedLogFreq = logF
             } else {
                 val semitoneJump = abs(logF - smoothedLogFreq) * 12.0 / ln(2.0)
-                // Fast snap on real note changes (>1.1 semitone), smooth calm glide on vibrato (<1.1 semitone)
-                val alpha = when {
-                    semitoneJump > 1.1 -> 0.85
-                    engineMode == PitchEngineMode.HARMONIC_INSTRUMENT -> 0.28
-                    else -> 0.36
+                val baseSteady = if (engineMode == PitchEngineMode.HARMONIC_INSTRUMENT) {
+                    profile.pitchAlphaSteady * 0.88
+                } else {
+                    profile.pitchAlphaSteady
                 }
+                // Progressive smooth transition between calm vibrato filtering and real note movement
+                val alpha = when {
+                    semitoneJump > 2.2 -> profile.pitchAlphaJump
+                    semitoneJump > 1.0 -> (baseSteady + profile.pitchAlphaJump) * 0.52
+                    else -> baseSteady
+                }.coerceIn(0.08, 0.85)
                 smoothedLogFreq += alpha * (logF - smoothedLogFreq)
             }
             exp(smoothedLogFreq)
@@ -231,6 +248,7 @@ class PitchTracker(
         }
 
         lastValidFreq = finalFreq
+        lastVoicedTimestampMs = timestampMs
 
         return PitchFrame(
             timestampMs = timestampMs,

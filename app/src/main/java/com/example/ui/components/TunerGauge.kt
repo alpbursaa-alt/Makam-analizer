@@ -2,7 +2,9 @@ package com.example.ui.components
 
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -58,14 +60,19 @@ fun TunerGauge(
     val dev = (reading?.deviationKoma ?: 0.0).coerceIn(-0.5, 0.5)
     val animatedDev by animateFloatAsState(
         targetValue = if (isVoiced && reading != null) dev.toFloat() else 0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessLow),
         label = "tuner_needle"
+    )
+    val animatedConf by animateIntAsState(
+        targetValue = if (isVoiced && reading != null) (confidence * 100).toInt().coerceIn(0, 99) else 0,
+        animationSpec = tween(durationMillis = 220),
+        label = "tuner_conf"
     )
 
     val tuningColor = when {
         !isVoiced || reading == null -> DimSlateText
-        abs(dev) <= 0.16 -> EmeraldConfirm
-        abs(dev) <= 0.34 -> BrassGold
+        abs(animatedDev) <= 0.16f -> EmeraldConfirm
+        abs(animatedDev) <= 0.34f -> BrassGold
         else -> AnatolianRose
     }
 
@@ -104,7 +111,7 @@ fun TunerGauge(
 
             Column(horizontalAlignment = Alignment.End) {
                 Text(
-                    text = if (reading != null) KomaSystem.formatDeviation(reading.deviationKoma) else "0.0 k",
+                    text = if (reading != null) KomaSystem.formatDeviation(animatedDev.toDouble()) else "0.0 k",
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontFamily = MaterialTheme.typography.labelMedium.fontFamily,
                         fontWeight = FontWeight.Bold
@@ -113,7 +120,7 @@ fun TunerGauge(
                 )
                 Text(
                     text = if (reading != null) {
-                        String.format(Locale.US, "%.1f Hz · %d%%", reading.freqHz, (confidence * 100).toInt().coerceIn(0, 99))
+                        String.format(Locale.US, "%.1f Hz · %d%%", reading.freqHz, animatedConf)
                     } else {
                         "— Hz"
                     },

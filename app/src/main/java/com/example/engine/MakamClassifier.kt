@@ -1,5 +1,6 @@
 package com.example.engine
 
+import com.example.data.AnalysisProfile
 import com.example.data.Makam
 import com.example.data.MakamCandidate
 import com.example.data.PersonalTemplate
@@ -71,9 +72,14 @@ class MakamClassifier {
     // Dwell tracking
     private var lastBin: Int = -1
     private var dwellCount: Int = 0
+    private var dwellDurationMs: Double = 0.0
     private var lastVoicedTsMs: Long = -1L
     private var lastContinuousKoma: Double = Double.NaN
     private var lastSeenBin: Int = -1
+
+    // EMA smoothed candidate scores for steady top-3 ranking & percentages
+    private val smoothedLongScores = HashMap<String, Double>()
+    private val smoothedShortScores = HashMap<String, Double>()
 
     private var initialMeanKoma: Double = Double.NaN
     private var earlySamplesCount: Int = 0
@@ -110,9 +116,12 @@ class MakamClassifier {
         kararEntryEnergy = 0.0
         lastBin = -1
         dwellCount = 0
+        dwellDurationMs = 0.0
         lastVoicedTsMs = -1L
         lastContinuousKoma = Double.NaN
         lastSeenBin = -1
+        smoothedLongScores.clear()
+        smoothedShortScores.clear()
         initialMeanKoma = Double.NaN
         earlySamplesCount = 0
         earlyKomaSum = 0.0
@@ -150,6 +159,7 @@ class MakamClassifier {
         if (observedMaxHz > 0.0 && observedMinHz < Double.MAX_VALUE) observedMinHz to observedMaxHz else 0.0 to 0.0
 
     fun getTotalVoicedSeconds(): Double = totalVoicedMs / 1000.0
+    fun getLongEnergy(): Double = longHist.sum()
 
     fun addObservation(
         timestampMs: Long,
@@ -160,7 +170,8 @@ class MakamClassifier {
         shortHalfLifeSec: Double = 4.0,
         longHalfLifeSec: Double = 12.0,
         calibrationBiasKoma: Double = 0.0,
-        perKomaBias: DoubleArray? = null
+        perKomaBias: DoubleArray? = null,
+        profile: AnalysisProfile = AnalysisProfile.DENGELI
     ) {
         val dtSec = if (lastVoicedTsMs >= 0) {
             ((timestampMs - lastVoicedTsMs).coerceIn(1L, 5000L)) / 1000.0
@@ -197,18 +208,32 @@ class MakamClassifier {
         perKomaDevSum[rawKomaClass] += deviationKoma
         perKomaDevCount[rawKomaClass]++
 
-        // Dwell-time weight & Asma Karar (sustained resting tone >= ~280ms)
+        // Dwell-time weight, ornament/grace-note damping & Asma Karar (sustained resting tone)
+        val stepMs = if (lastVoicedTsMs >= 0 && (timestampMs - lastVoicedTsMs) in 1L..240L) {
+            (timestampMs - lastVoicedTsMs).toDouble()
+        } else 10.0
+
         if (lastBin >= 0 && circularBinDist(bin, lastBin) <= 2) {
             dwellCount = (dwellCount + 1).coerceAtMost(50)
+            dwellDurationMs = (dwellDurationMs + stepMs).coerceAtMost(2000.0)
         } else {
             dwellCount = 1
+            dwellDurationMs = stepMs
             lastBin = bin
         }
-        if (dwellCount >= 18) {
+        if (dwellDurationMs >= 260.0) {
             asmaKararHist[bin] += 0.35
         }
 
-        val dwellWeight = 0.6 + (dwellCount.toDouble() / 16.0).coerceAtMost(2.2)
+        // Fast grace notes / transient passing pitches get reduced histogram weight
+        val ornamentFactor = if (profile.ornamentMinDwellMs > 0L && dwellDurationMs < profile.ornamentMinDwellMs) {
+            val ratio = (dwellDurationMs / profile.ornamentMinDwellMs.toDouble()).coerceIn(0.0, 1.0)
+            profile.ornamentBaseWeight + (1.0 - profile.ornamentBaseWeight) * ratio
+        } else {
+            1.0
+        }
+
+        val dwellWeight = (0.6 + (dwellCount.toDouble() / 16.0).coerceAtMost(2.2)) * ornamentFactor
         val weight = confidence.coerceIn(0.5, 1.0) * dwellWeight
 
         shortHist[bin] += weight
@@ -262,7 +287,8 @@ class MakamClassifier {
     fun classify(
         makams: List<Makam>,
         personalTemplates: Map<String, PersonalTemplate>,
-        useShortWindow: Boolean = false
+        useShortWindow: Boolean = false,
+        profile: AnalysisProfile = AnalysisProfile.DENGELI
     ): List<MakamCandidate> {
         val observed = if (useShortWindow) shortHist else longHist
         val energy = observed.sum()
@@ -340,14 +366,20 @@ class MakamClassifier {
             }
 
             if (bestScore > Double.NEGATIVE_INFINITY) {
-                val clamped = bestScore.coerceIn(0.0, 1.0)
+                val rawClamped = bestScore.coerceIn(0.0, 1.0)
+                val emaMap = if (useShortWindow) smoothedShortScores else smoothedLongScores
+                val alpha = profile.scoreEmaAlpha.coerceIn(0.08, 1.0)
+                val prev = emaMap[makam.id]
+                val smoothed = if (prev == null) rawClamped else (prev + alpha * (rawClamped - prev))
+                emaMap[makam.id] = smoothed
+
                 bestPerMakam.add(
                     MakamCandidate(
                         makam = makam,
                         tonicKoma = bestTonic,
                         tonicName = KomaSystem.getTonicName(bestTonic),
-                        score = clamped,
-                        confidencePercent = (clamped * 100.0).toInt().coerceIn(0, 99),
+                        score = smoothed,
+                        confidencePercent = (smoothed * 100.0).toInt().coerceIn(0, 99),
                         personalWeightUsed = personalWeight
                     )
                 )
@@ -357,10 +389,12 @@ class MakamClassifier {
         val sorted = bestPerMakam.sortedByDescending { it.score }
         if (sorted.isEmpty()) return emptyList()
 
+        // Gentle confidence warm-up while acoustic evidence is still accumulating
+        val energyRamp = (energy / (profile.warmupMinEnergy * 1.6).coerceAtLeast(1.0)).coerceIn(0.38, 1.0)
         val topScore = sorted.first().score.coerceAtLeast(0.01)
         return sorted.take(3).map { cand ->
             val relativeBoost = (cand.score / topScore)
-            val calibratedPct = ((cand.score * 0.65 + relativeBoost * cand.score * 0.35) * 116.0)
+            val calibratedPct = ((cand.score * 0.65 + relativeBoost * cand.score * 0.35) * 116.0 * energyRamp)
                 .toInt().coerceIn(1, 98)
             cand.copy(confidencePercent = calibratedPct)
         }

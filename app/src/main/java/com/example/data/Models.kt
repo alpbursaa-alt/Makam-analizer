@@ -56,7 +56,9 @@ data class ModulationSnapshot(
     val candidateTonicName: String?,
     val candidateProgress: Float, // 0..1 hysteresis timer progress
     val bannerMessage: String?,
-    val initialMakamId: String?
+    val initialMakamId: String?,
+    val isWarmingUp: Boolean = false,
+    val warmupProgress: Float = 1f
 )
 
 data class TimelinePoint(
@@ -104,6 +106,157 @@ enum class PitchEngineMode(val label: String, val desc: String) {
     HARMONIC_INSTRUMENT("Harmonik pYIN (Çalgı)", "Ud, kanun, ney için doğuşkan ve oktav korumalı mod")
 }
 
+enum class AnalysisProfile(
+    val label: String,
+    val shortDesc: String,
+    val pitchAlphaSteady: Double,
+    val pitchAlphaJump: Double,
+    val medianWindow: Int,
+    val silenceResetMs: Long,
+    val ornamentMinDwellMs: Long,
+    val ornamentBaseWeight: Double,
+    val scoreEmaAlpha: Double,
+    val initialWarmupMs: Long,
+    val warmupMinEnergy: Double,
+    val modulationHoldMs: Long,
+    val modulationLeadPercent: Double,
+    val modulationGraceMs: Long,
+    val displayKomaEmaAlpha: Double,
+    val displayDevEmaAlpha: Double
+) {
+    HIZLI(
+        label = "Hızlı",
+        shortDesc = "Süsleme ve çarpmaları korur",
+        pitchAlphaSteady = 0.34,
+        pitchAlphaJump = 0.78,
+        medianWindow = 5,
+        silenceResetMs = 450L,
+        ornamentMinDwellMs = 100L,
+        ornamentBaseWeight = 0.42,
+        scoreEmaAlpha = 0.48,
+        initialWarmupMs = 1500L,
+        warmupMinEnergy = 6.0,
+        modulationHoldMs = 4500L,
+        modulationLeadPercent = 12.0,
+        modulationGraceMs = 900L,
+        displayKomaEmaAlpha = 0.55,
+        displayDevEmaAlpha = 0.48
+    ),
+    DENGELI(
+        label = "Dengeli",
+        shortDesc = "Doğal akış, sakin geçki",
+        pitchAlphaSteady = 0.20,
+        pitchAlphaJump = 0.62,
+        medianWindow = 7,
+        silenceResetMs = 600L,
+        ornamentMinDwellMs = 160L,
+        ornamentBaseWeight = 0.28,
+        scoreEmaAlpha = 0.28,
+        initialWarmupMs = 2500L,
+        warmupMinEnergy = 11.0,
+        modulationHoldMs = 6500L,
+        modulationLeadPercent = 15.0,
+        modulationGraceMs = 1400L,
+        displayKomaEmaAlpha = 0.34,
+        displayDevEmaAlpha = 0.28
+    ),
+    OTURAKLI(
+        label = "Oturaklı",
+        shortDesc = "En sakin grafik, yüksek kararlılık",
+        pitchAlphaSteady = 0.13,
+        pitchAlphaJump = 0.48,
+        medianWindow = 9,
+        silenceResetMs = 750L,
+        ornamentMinDwellMs = 240L,
+        ornamentBaseWeight = 0.18,
+        scoreEmaAlpha = 0.18,
+        initialWarmupMs = 4000L,
+        warmupMinEnergy = 18.0,
+        modulationHoldMs = 9000L,
+        modulationLeadPercent = 18.0,
+        modulationGraceMs = 2000L,
+        displayKomaEmaAlpha = 0.22,
+        displayDevEmaAlpha = 0.18
+    )
+}
+
+enum class InstrumentType(
+    val label: String,
+    val subtitle: String,
+    val supportsGlissando: Boolean,
+    val defaultReverb: Float,
+    val defaultVibrato: Float,
+    val defaultGlissandoMs: Int
+) {
+    ARABESK_KEMAN(
+        label = "Arabesk Keman",
+        subtitle = "Glissando & vibrato",
+        supportsGlissando = true,
+        defaultReverb = 0.45f,
+        defaultVibrato = 0.78f,
+        defaultGlissandoMs = 115
+    ),
+    PIYANO(
+        label = "Akustik Piyano",
+        subtitle = "53-koma akortlu",
+        supportsGlissando = false,
+        defaultReverb = 0.34f,
+        defaultVibrato = 0.0f,
+        defaultGlissandoMs = 0
+    ),
+    UD(
+        label = "Ud",
+        subtitle = "Mizraplı sıcak tel",
+        supportsGlissando = false,
+        defaultReverb = 0.30f,
+        defaultVibrato = 0.15f,
+        defaultGlissandoMs = 0
+    ),
+    NEY(
+        label = "Ney",
+        subtitle = "Nefesli ve sıcak",
+        supportsGlissando = true,
+        defaultReverb = 0.52f,
+        defaultVibrato = 0.48f,
+        defaultGlissandoMs = 95
+    ),
+    KANUN(
+        label = "Kanun",
+        subtitle = "Parlak çift tel",
+        supportsGlissando = false,
+        defaultReverb = 0.36f,
+        defaultVibrato = 0.0f,
+        defaultGlissandoMs = 0
+    ),
+    TANBUR(
+        label = "Tanbur",
+        subtitle = "Derin gövde rezonansı",
+        supportsGlissando = true,
+        defaultReverb = 0.42f,
+        defaultVibrato = 0.30f,
+        defaultGlissandoMs = 70
+    )
+}
+
+data class SynthSettings(
+    val instrument: InstrumentType = InstrumentType.ARABESK_KEMAN,
+    val tempoBpm: Int = 84,
+    val reverbAmount: Float = 0.42f,
+    val vibratoDepth: Float = 0.65f,
+    val glissandoMs: Int = 95
+)
+
+data class PlaybackUiState(
+    val isPlayingSeyir: Boolean = false,
+    val playingMakamId: String? = null,
+    val playingMakamName: String? = null,
+    val activePerdeName: String? = null,
+    val activeKoma: Int? = null,
+    val progress: Float = 0f,
+    val isDroneActive: Boolean = false,
+    val droneMakamName: String? = null
+)
+
 data class AppSettings(
     val referenceA4Hz: Double = 440.0,
     val ahenk: KomaSystem.Ahenk = KomaSystem.Ahenk.BOLAHENK,
@@ -112,13 +265,15 @@ data class AppSettings(
     val longWindowSec: Double = 24.0,
     val voiceRange: KomaSystem.VoiceRange = KomaSystem.VoiceRange.ALL,
     val pitchEngineMode: PitchEngineMode = PitchEngineMode.PYIN_FAST,
+    val analysisProfile: AnalysisProfile = AnalysisProfile.DENGELI,
     val vibratoSmoothing: Boolean = true,
     val saveRawAudio: Boolean = false,
     val calibrationBiasKoma: Double = 0.0,
     val perKomaBias: DoubleArray = DoubleArray(KomaSystem.KOMAS_PER_OCTAVE),
     val calibratedMinHz: Double = 0.0,
     val calibratedMaxHz: Double = 0.0,
-    val isCalibrated: Boolean = false
+    val isCalibrated: Boolean = false,
+    val synth: SynthSettings = SynthSettings()
 )
 
 object JsonCodec {

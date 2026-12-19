@@ -28,8 +28,10 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.Piano
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -60,9 +62,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.toColorInt
 import com.example.R
+import com.example.data.InstrumentType
 import com.example.data.Makam
 import com.example.data.PersonalTemplate
+import com.example.data.PlaybackUiState
+import com.example.data.SynthSettings
 import com.example.dsp.KomaSystem
+import com.example.ui.components.InstrumentStudioPanel
+import com.example.ui.components.MakamKeyboardSheet
 import com.example.ui.theme.AnatolianRose
 import com.example.ui.theme.BrassGold
 import com.example.ui.theme.BrassGoldContainer
@@ -82,6 +89,18 @@ import com.example.ui.theme.OnBrassGold
 fun MakamDbScreen(
     makams: List<Makam>,
     personalTemplates: Map<String, PersonalTemplate>,
+    synthSettings: SynthSettings,
+    playbackState: PlaybackUiState,
+    referenceA4Hz: Double,
+    ahenkOffsetKoma: Int,
+    onSelectInstrument: (InstrumentType) -> Unit,
+    onUpdateSynth: ((SynthSettings) -> SynthSettings) -> Unit,
+    onStopSeyir: () -> Unit,
+    onStartKeyboard: () -> Unit,
+    onStopKeyboard: () -> Unit,
+    onKeyPress: (Makam, Int, Boolean) -> Unit,
+    onKeyRelease: (Int) -> Unit,
+    onToggleDrone: (Makam?) -> Unit,
     onSaveMakam: (Makam) -> Unit,
     onDeleteCustomMakam: (String) -> Unit,
     onCreateCustomMakam: (String) -> Unit,
@@ -93,6 +112,7 @@ fun MakamDbScreen(
 ) {
     var query by remember { mutableStateOf("") }
     var editingMakam by remember { mutableStateOf<Makam?>(null) }
+    var keyboardMakam by remember { mutableStateOf<Makam?>(null) }
     var showAddCustom by remember { mutableStateOf(false) }
 
     val filtered = remember(makams, query) {
@@ -163,6 +183,22 @@ fun MakamDbScreen(
                     }
                 }
 
+                InstrumentStudioPanel(
+                    synthSettings = synthSettings,
+                    playbackState = playbackState,
+                    onSelectInstrument = onSelectInstrument,
+                    onUpdateSynth = onUpdateSynth,
+                    onStopSeyir = onStopSeyir
+                )
+
+                InstrumentStudioPanel(
+                    synthSettings = synthSettings,
+                    playbackState = playbackState,
+                    onSelectInstrument = onSelectInstrument,
+                    onUpdateSynth = onUpdateSynth,
+                    onStopSeyir = onStopSeyir
+                )
+
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
@@ -180,12 +216,17 @@ fun MakamDbScreen(
         items(filtered, key = { it.id }) { m ->
             val tpl = personalTemplates[m.id]
             val dotColor = runCatching { Color(m.renkHex.toColorInt()) }.getOrDefault(BrassGold)
+            val isThisPlaying = playbackState.isPlayingSeyir && playbackState.playingMakamId == m.id
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ObsidianSurface, RoundedCornerShape(18.dp))
-                    .border(1.dp, ObsidianOutlineSubtle, RoundedCornerShape(18.dp))
+                    .border(
+                        width = if (isThisPlaying) 1.5.dp else 1.dp,
+                        color = if (isThisPlaying) BrassGold else ObsidianOutlineSubtle,
+                        shape = RoundedCornerShape(18.dp)
+                    )
                     .clickable { editingMakam = m }
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -203,7 +244,7 @@ fun MakamDbScreen(
                     Text(
                         text = m.ad,
                         style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = if (isThisPlaying) BrassGold else MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     )
                     if (m.dogrulanmali) {
@@ -233,10 +274,21 @@ fun MakamDbScreen(
                         modifier = Modifier.testTag("play_seyir_${m.id}")
                     ) {
                         Icon(
-                            Icons.Rounded.PlayArrow,
-                            contentDescription = "${m.ad} örnek seyir çal",
-                            tint = IznikTurquoise,
-                            modifier = Modifier.size(20.dp)
+                            imageVector = if (isThisPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isThisPlaying) "${m.ad} seyir durdur" else "${m.ad} örnek seyir çal",
+                            tint = if (isThisPlaying) AnatolianRose else IznikTurquoise,
+                            modifier = Modifier.size(21.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { keyboardMakam = m },
+                        modifier = Modifier.testTag("open_keyboard_${m.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.Piano,
+                            contentDescription = "${m.ad} etkileşimli klavyeyi aç",
+                            tint = BrassGold,
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                     IconButton(onClick = { editingMakam = m }) {
@@ -327,6 +379,42 @@ fun MakamDbScreen(
                 onCancel = { editingMakam = null }
             )
         }
+    }
+
+    keyboardMakam?.let { target ->
+        MakamKeyboardSheet(
+            makam = target,
+            synthSettings = synthSettings,
+            playbackState = playbackState,
+            referenceA4Hz = referenceA4Hz,
+            ahenkOffsetKoma = ahenkOffsetKoma,
+            onSelectInstrument = onSelectInstrument,
+            onStartKeyboard = onStartKeyboard,
+            onStopKeyboard = onStopKeyboard,
+            onKeyPress = { relKoma, isSlide -> onKeyPress(target, relKoma, isSlide) },
+            onKeyRelease = onKeyRelease,
+            onPlaySampleSeyir = onPlaySampleSeyir,
+            onToggleDrone = { m -> onToggleDrone(m) },
+            onDismiss = { keyboardMakam = null }
+        )
+    }
+
+    keyboardMakam?.let { target ->
+        MakamKeyboardSheet(
+            makam = target,
+            synthSettings = synthSettings,
+            playbackState = playbackState,
+            referenceA4Hz = referenceA4Hz,
+            ahenkOffsetKoma = ahenkOffsetKoma,
+            onSelectInstrument = onSelectInstrument,
+            onStartKeyboard = onStartKeyboard,
+            onStopKeyboard = onStopKeyboard,
+            onKeyPress = { relKoma, isSlide -> onKeyPress(target, relKoma, isSlide) },
+            onKeyRelease = onKeyRelease,
+            onPlaySampleSeyir = onPlaySampleSeyir,
+            onToggleDrone = { m -> onToggleDrone(m) },
+            onDismiss = { keyboardMakam = null }
+        )
     }
 
     if (showAddCustom) {

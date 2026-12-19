@@ -1,5 +1,10 @@
 package com.example
 
+import com.example.audio.InstrumentVoiceFactory
+import com.example.audio.SchroederReverb
+import com.example.audio.SeyirComposer
+import com.example.data.AnalysisProfile
+import com.example.data.InstrumentType
 import com.example.data.Makam
 import com.example.data.MakamCandidate
 import com.example.data.ModulationPhase
@@ -194,5 +199,230 @@ class MakamEngineUnitTest {
         assertEquals(ussak.dizi.size, refined.size)
         assertEquals(1.0, refined[0], 0.001)
         assertTrue("Expected Segâh weight raised by personal template", refined[1] > 0.65)
+    }
+
+    @Test
+    fun allSixInstrumentsProduceFiniteBoundedNonSilentSamples() {
+        for (inst in InstrumentType.entries) {
+            val voice = InstrumentVoiceFactory.create(
+                type = inst,
+                freqHz = 293.66,
+                velocity = 0.85f,
+                vibratoDepth = inst.defaultVibrato,
+                glissandoMs = inst.defaultGlissandoMs,
+                initialFromFreqHz = if (inst.supportsGlissando) 261.63 else 293.66
+            )
+            var peak = 0f
+            for (i in 0 until 2400) {
+                if (i == 1200 && inst.supportsGlissando) {
+                    voice.retune(330.0, 90)
+                }
+                val s = InstrumentVoiceFactory.softLimit(voice.nextSample())
+                assertTrue("${inst.name} produced NaN/Inf at sample $i", s.isFinite())
+                assertTrue("${inst.name} clipped at sample $i: $s", abs(s) <= 1.0f)
+                if (abs(s) > peak) peak = abs(s)
+            }
+            assertTrue("${inst.name} appears silent (peak=$peak)", peak > 0.02f)
+            voice.releaseNote()
+            val tailSample = InstrumentVoiceFactory.softLimit(voice.nextSample())
+            assertTrue("${inst.name} tail produced NaN/Inf", tailSample.isFinite())
+        }
+    }
+
+    @Test
+    fun schroederReverbRemainsStableOnImpulseAndSustainedInput() {
+        val reverb = SchroederReverb(InstrumentVoiceFactory.SAMPLE_RATE)
+        var maxOut = 0f
+        for (i in 0 until 12000) {
+            val input = when {
+                i == 0 -> 1.0f
+                i in 2000..4000 -> (0.5 * sin(2.0 * PI * 330.0 * i / 44100.0)).toFloat()
+                else -> 0f
+            }
+            val out = reverb.process(input, 0.55f)
+            assertTrue("Reverb produced NaN/Inf at sample $i", out.isFinite())
+            if (abs(out) > maxOut) maxOut = abs(out)
+        }
+        assertTrue("Reverb exceeded expected bound: $maxOut", maxOut <= 1.5f)
+        assertTrue("Reverb output was silent", maxOut > 0.2f)
+    }
+
+    @Test
+    fun seyirComposerCoversAllDirectionsAndComfortableFrequencies() {
+        val directions = listOf("cikici", "inici", "cikici-inici")
+        for (dir in directions) {
+            val makam = Makam(
+                id = "test_$dir",
+                ad = "Test $dir",
+                dizi = listOf(0, 8, 13, 22, 31, 35, 44, 53),
+                agirlik = listOf(1.0, 0.85, 0.45, 0.9, 0.55, 0.4, 0.35, 0.5),
+                guclu = 22,
+                seyir = dir,
+                ayirtedici = listOf(8, 22),
+                varsayilanKararPerde = 9
+            )
+            val notes = SeyirComposer.compose(makam)
+            assertTrue("$dir phrase should not be empty", notes.isNotEmpty())
+            assertTrue("$dir phrase must include karar (0)", notes.any { !it.isRest && it.relKoma == 0 })
+            assertTrue("$dir phrase must include guclu (22)", notes.any { !it.isRest && it.relKoma == 22 })
+            for (n in notes.filter { !it.isRest }) {
+                val hz = SeyirComposer.noteToHz(makam, n.relKoma, 440.0, 0)
+                assertTrue("Frequency out of range: $hz Hz", hz in 165.0..760.0)
+            }
+        }
+    }
+
+    @Test
+    fun analysisProfilesAreMonotonicallyOrdered() {
+        val h = AnalysisProfile.HIZLI
+        val d = AnalysisProfile.DENGELI
+        val o = AnalysisProfile.OTURAKLI
+
+        assertTrue(h.medianWindow < d.medianWindow && d.medianWindow < o.medianWindow)
+        assertTrue(h.ornamentMinDwellMs < d.ornamentMinDwellMs && d.ornamentMinDwellMs < o.ornamentMinDwellMs)
+        assertTrue(h.initialWarmupMs < d.initialWarmupMs && d.initialWarmupMs < o.initialWarmupMs)
+        assertTrue(h.modulationHoldMs < d.modulationHoldMs && d.modulationHoldMs < o.modulationHoldMs)
+        assertTrue(h.modulationGraceMs < d.modulationGraceMs && d.modulationGraceMs < o.modulationGraceMs)
+        assertTrue(h.pitchAlphaSteady > d.pitchAlphaSteady && d.pitchAlphaSteady > o.pitchAlphaSteady)
+        assertTrue(h.scoreEmaAlpha > d.scoreEmaAlpha && d.scoreEmaAlpha > o.scoreEmaAlpha)
+    }
+
+    @Test
+    fun ornamentDampingReducesShortGraceNoteImpact() {
+        val classifier = MakamClassifier()
+        // Sustained note on Rast (0) for 400 ms (40 frames x 10ms)
+        var t = 0L
+        repeat(40) {
+            classifier.addObservation(
+                timestampMs = t,
+                freqHz = KomaSystem.komaToFreq(0.0),
+                confidence = 0.9,
+                continuousKoma = 0.0,
+                deviationKoma = 0.0,
+                profile = AnalysisProfile.OTURAKLI
+            )
+            t += 10L
+        }
+        // Very brief passing grace note on koma 28 (40 ms -> 4 frames)
+        repeat(4) {
+            classifier.addObservation(
+                timestampMs = t,
+                freqHz = KomaSystem.komaToFreq(28.0),
+                confidence = 0.9,
+                continuousKoma = 28.0,
+                deviationKoma = 0.0,
+                profile = AnalysisProfile.OTURAKLI
+            )
+            t += 10L
+        }
+        val hist = classifier.getLongHistogramCopy()
+        val sustainedEnergy = hist[0]
+        val ornamentEnergy = hist[56] // 28 * 2
+        assertTrue(
+            "Expected sustained energy ($sustainedEnergy) to vastly outweigh damped ornament ($ornamentEnergy)",
+            sustainedEnergy > ornamentEnergy * 10.0
+        )
+    }
+
+    @Test
+    fun warmupDelaysFirstMakamLockInUntilReady() {
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48)
+        )
+        val cand = MakamCandidate(rast, 0, "Rast", 0.85, 86, 0.0)
+        val hist = DoubleArray(106)
+        val tracker = ModulationTracker()
+        val profile = AnalysisProfile.DENGELI // 2500 ms warmup, minEnergy 11.0
+
+        val s0 = tracker.update(0L, listOf(cand), listOf(cand), hist, profile = profile, longEnergy = 5.0)
+        assertTrue(s0.isWarmingUp)
+        assertEquals(null, s0.activeMakam)
+
+        val s1 = tracker.update(1200L, listOf(cand), listOf(cand), hist, profile = profile, longEnergy = 9.0)
+        assertTrue(s1.isWarmingUp)
+        assertEquals(null, s1.activeMakam)
+
+        val s2 = tracker.update(2700L, listOf(cand), listOf(cand), hist, profile = profile, longEnergy = 16.0)
+        assertTrue(!s2.isWarmingUp)
+        assertEquals("rast", s2.activeMakam?.id)
+    }
+
+    @Test
+    fun leakyBucketHysteresisToleratesBriefDipAndClearsOnLongDrop() {
+        val ussak = Makam(
+            id = "ussak", ad = "Uşşak", dizi = listOf(0, 8, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.45, 0.9, 0.55, 0.4, 0.35, 0.5),
+            guclu = 22, seyir = "cikici", ayirtedici = listOf(8, 22)
+        )
+        val hicaz = Makam(
+            id = "hicaz", ad = "Hicaz", dizi = listOf(0, 5, 17, 22, 31, 39, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.85, 0.9, 0.5, 0.5, 0.4, 0.55),
+            guclu = 22, seyir = "cikici-inici", ayirtedici = listOf(5, 17)
+        )
+        val uStrong = MakamCandidate(ussak, 9, "Dügâh", 0.82, 82, 0.0)
+        val hStrong = MakamCandidate(hicaz, 9, "Dügâh", 0.95, 95, 0.0)
+        val uTie = MakamCandidate(ussak, 9, "Dügâh", 0.88, 86, 0.0)
+        val hist = DoubleArray(106)
+        hist[(9 + 5) * 2] = 10.0
+
+        val profile = AnalysisProfile.DENGELI // 6500ms hold, 1400ms grace
+        val tracker = ModulationTracker()
+        // Lock in Uşşak
+        tracker.update(0L, listOf(uStrong), listOf(uStrong), hist, profile = profile, longEnergy = 20.0)
+        tracker.update(2600L, listOf(uStrong), listOf(uStrong), hist, profile = profile, longEnergy = 20.0)
+
+        // Build up Hicaz candidate for 3.6 seconds
+        tracker.update(3600L, listOf(uStrong, hStrong), listOf(hStrong, uStrong), hist, profile = profile, longEnergy = 25.0)
+        val beforeDip = tracker.update(6200L, listOf(uStrong, hStrong), listOf(hStrong, uStrong), hist, profile = profile, longEnergy = 25.0)
+        assertEquals(ModulationPhase.GECKI_ADAYI, beforeDip.phase)
+        assertTrue(beforeDip.candidateProgress > 0.35f)
+
+        // Brief 500 ms dip -> must stay GECKI_ADAYI with retained progress!
+        val duringDip = tracker.update(6700L, listOf(uStrong), listOf(uTie, hStrong), hist, profile = profile, longEnergy = 25.0)
+        assertEquals(ModulationPhase.GECKI_ADAYI, duringDip.phase)
+        assertTrue("Expected leaky bucket to preserve progress, got ${duringDip.candidateProgress}", duringDip.candidateProgress > 0.2f)
+
+        // Long sustained drop (> 1400 ms grace) -> clears candidate cleanly back to ANA_MAKAM
+        val afterLongDrop = tracker.update(8600L, listOf(uStrong), listOf(uTie, hStrong), hist, profile = profile, longEnergy = 25.0)
+        assertEquals(ModulationPhase.ANA_MAKAM, afterLongDrop.phase)
+        assertEquals(0f, afterLongDrop.candidateProgress, 0.001f)
+    }
+
+    @Test
+    fun classifierEmaSmoothingDampensSuddenScoreChanges() {
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48)
+        )
+        val fastCls = MakamClassifier()
+        val calmCls = MakamClassifier()
+        var t = 0L
+        repeat(40) {
+            val k = listOf(0.0, 9.0, 17.0, 31.0)[it % 4]
+            fastCls.addObservation(t, KomaSystem.komaToFreq(k), 0.92, k, 0.0, profile = AnalysisProfile.HIZLI)
+            calmCls.addObservation(t, KomaSystem.komaToFreq(k), 0.92, k, 0.0, profile = AnalysisProfile.OTURAKLI)
+            t += 120L
+        }
+        val fastBase = fastCls.classify(listOf(rast), emptyMap(), profile = AnalysisProfile.HIZLI).first().score
+        val calmBase = calmCls.classify(listOf(rast), emptyMap(), profile = AnalysisProfile.OTURAKLI).first().score
+
+        // Inject short conflicting off-scale burst
+        repeat(15) {
+            fastCls.addObservation(t, KomaSystem.komaToFreq(25.0), 0.92, 25.0, 0.0, profile = AnalysisProfile.HIZLI)
+            calmCls.addObservation(t, KomaSystem.komaToFreq(25.0), 0.92, 25.0, 0.0, profile = AnalysisProfile.OTURAKLI)
+            t += 80L
+        }
+        val fastAfter = fastCls.classify(listOf(rast), emptyMap(), profile = AnalysisProfile.HIZLI).first().score
+        val calmAfter = calmCls.classify(listOf(rast), emptyMap(), profile = AnalysisProfile.OTURAKLI).first().score
+
+        val fastDelta = abs(fastBase - fastAfter)
+        val calmDelta = abs(calmBase - calmAfter)
+        assertTrue(
+            "Expected OTURAKLI score delta ($calmDelta) to be smaller than HIZLI ($fastDelta)",
+            calmDelta <= fastDelta
+        )
     }
 }

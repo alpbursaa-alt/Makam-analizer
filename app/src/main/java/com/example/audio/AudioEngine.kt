@@ -48,6 +48,7 @@ class AudioEngine(private val context: Context) {
         voiceRangeProvider: () -> KomaSystem.VoiceRange,
         engineModeProvider: () -> com.example.data.PitchEngineMode,
         vibratoSmoothingProvider: () -> Boolean,
+        analysisProfileProvider: () -> com.example.data.AnalysisProfile = { com.example.data.AnalysisProfile.DENGELI },
         saveRawAudio: Boolean
     ): Flow<PitchFrame> = flow {
         val sampleRate = PitchTracker.TARGET_SAMPLE_RATE
@@ -143,7 +144,8 @@ class AudioEngine(private val context: Context) {
                             confidenceThreshold = confidenceThresholdProvider(),
                             voiceRange = voiceRangeProvider(),
                             engineMode = engineModeProvider(),
-                            vibratoSmoothing = vibratoSmoothingProvider()
+                            vibratoSmoothing = vibratoSmoothingProvider(),
+                            profile = analysisProfileProvider()
                         )
                         emit(frame)
                     }
