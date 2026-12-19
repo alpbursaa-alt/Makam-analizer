@@ -66,8 +66,6 @@ class MakamClassifier {
     private var ascStepWeight = 0.0
     private var descStepWeight = 0.0
     private var prevStepKoma = Double.NaN
-    private var tizEntryEnergy = 0.0
-    private var kararEntryEnergy = 0.0
 
     // Dwell tracking
     private var lastBin: Int = -1
@@ -81,9 +79,12 @@ class MakamClassifier {
     private val smoothedLongScores = HashMap<String, Double>()
     private val smoothedShortScores = HashMap<String, Double>()
 
-    private var initialMeanKoma: Double = Double.NaN
+    private var earlyWeightedKomaSum: Double = 0.0
+    private var earlyWeightTotal: Double = 0.0
     private var earlySamplesCount: Int = 0
-    private var earlyKomaSum: Double = 0.0
+    private var runningMeanUnwrapped: Double = Double.NaN
+    private var sessionMinUnwrapped: Double = Double.POSITIVE_INFINITY
+    private var sessionMaxUnwrapped: Double = Double.NEGATIVE_INFINITY
     private var totalVoicedMs: Long = 0L
     private var totalDeviationAbsSum: Double = 0.0
     private var totalDeviationSignedSum: Double = 0.0
@@ -94,6 +95,7 @@ class MakamClassifier {
     private data class CachedTemplate(
         val key: Int,
         val template: DoubleArray,
+        val tplProb: DoubleArray,
         val forbiddenMask: BooleanArray,
         val distinctiveBins: List<Int>,
         val norm: Double
@@ -112,8 +114,6 @@ class MakamClassifier {
         ascStepWeight = 0.0
         descStepWeight = 0.0
         prevStepKoma = Double.NaN
-        tizEntryEnergy = 0.0
-        kararEntryEnergy = 0.0
         lastBin = -1
         dwellCount = 0
         dwellDurationMs = 0.0
@@ -122,9 +122,12 @@ class MakamClassifier {
         lastSeenBin = -1
         smoothedLongScores.clear()
         smoothedShortScores.clear()
-        initialMeanKoma = Double.NaN
+        earlyWeightedKomaSum = 0.0
+        earlyWeightTotal = 0.0
         earlySamplesCount = 0
-        earlyKomaSum = 0.0
+        runningMeanUnwrapped = Double.NaN
+        sessionMinUnwrapped = Double.POSITIVE_INFINITY
+        sessionMaxUnwrapped = Double.NEGATIVE_INFINITY
         totalVoicedMs = 0L
         totalDeviationAbsSum = 0.0
         totalDeviationSignedSum = 0.0
@@ -257,14 +260,25 @@ class MakamClassifier {
         }
         prevStepKoma = compensatedKoma
 
-        // Opening register tracking (first ~3 seconds) for tîzden-giriş (Mahur/Muhayyer/Hicazkâr)
-        if (earlySamplesCount < 220) {
-            earlyKomaSum += compensatedKoma
+        // Opening register & global contour tracking in UNWRAPPED continuous koma space
+        // so octave position and arbitrary transpositions/ahenk shifts never wrap 53 -> 0.
+        if (totalVoicedMs <= 3000L && earlySamplesCount < 220) {
+            val openingDecay = exp(-(totalVoicedMs / 1000.0) / 1.4)
+            earlyWeightedKomaSum += compensatedKoma * openingDecay
+            earlyWeightTotal += openingDecay
             earlySamplesCount++
-            initialMeanKoma = earlyKomaSum / earlySamplesCount
-            val wrapped = KomaSystem.wrapKoma(compensatedKoma)
-            if (wrapped in 30.0..52.5) tizEntryEnergy += 1.0
-            else if (wrapped <= 18.0) kararEntryEnergy += 1.0
+        }
+        if (runningMeanUnwrapped.isNaN()) {
+            runningMeanUnwrapped = compensatedKoma
+        } else {
+            val meanAlpha = (dtSec / 8.0).coerceIn(0.01, 0.25)
+            runningMeanUnwrapped += meanAlpha * (compensatedKoma - runningMeanUnwrapped)
+        }
+        // Track session span while guarding against isolated single-frame octave glitches
+        val jumpFromPrev = if (lastContinuousKoma.isNaN()) 0.0 else abs(compensatedKoma - lastContinuousKoma)
+        if (jumpFromPrev <= 42.0 || dwellCount >= 3) {
+            if (compensatedKoma < sessionMinUnwrapped) sessionMinUnwrapped = compensatedKoma
+            if (compensatedKoma > sessionMaxUnwrapped) sessionMaxUnwrapped = compensatedKoma
         }
 
         totalVoicedMs += if (lastVoicedTsMs >= 0 && (timestampMs - lastVoicedTsMs) < 200L) {
@@ -419,7 +433,7 @@ class MakamClassifier {
         var jsSum = 0.0
 
         val tpl = cached.template
-        val tplProb = normalizeProb(tpl)
+        val tplProb = cached.tplProb
 
         for (b in 0 until BINS) {
             val obsIdx = (b + shiftBins) % BINS
@@ -495,34 +509,31 @@ class MakamClassifier {
     }
 
     private fun inferEntryRegister(): String? {
-        if (earlySamplesCount < 25) return null
+        if (earlySamplesCount < 16 || earlyWeightTotal <= 1e-6) return null
+        if (!sessionMinUnwrapped.isFinite() || !sessionMaxUnwrapped.isFinite()) return null
+        val span = sessionMaxUnwrapped - sessionMinUnwrapped
+        if (span < 18.0) return null
+        val openingMean = earlyWeightedKomaSum / earlyWeightTotal
+        val relPos = ((openingMean - sessionMinUnwrapped) / span).coerceIn(0.0, 1.0)
         return when {
-            tizEntryEnergy > kararEntryEnergy * 1.45 -> "tiz"
-            kararEntryEnergy > tizEntryEnergy * 1.35 -> "karar"
+            relPos >= 0.58 -> "tiz"
+            relPos <= 0.35 -> "karar"
             else -> "orta"
         }
     }
 
     private fun inferObservedSeyir(): String? {
         val totalDir = ascStepWeight + descStepWeight
-        if (earlySamplesCount < 25 || totalVoicedMs < 2200L || initialMeanKoma.isNaN()) return null
-        val entryWrapped = KomaSystem.wrapKoma(initialMeanKoma)
-        var weightedSum = 0.0
-        var totalW = 0.0
-        for (i in 0 until BINS) {
-            val v = longHist[i]
-            if (v > 0.01) {
-                weightedSum += (i / 2.0) * v
-                totalW += v
-            }
+        if (earlySamplesCount < 16 || earlyWeightTotal <= 1e-6 || totalVoicedMs < 2200L || runningMeanUnwrapped.isNaN()) {
+            return null
         }
-        if (totalW < 1e-6) return null
-        val meanKoma = weightedSum / totalW
+        val openingMean = earlyWeightedKomaSum / earlyWeightTotal
+        val netMove = runningMeanUnwrapped - openingMean
         val descBias = if (totalDir > 4.0) (descStepWeight - ascStepWeight) / totalDir else 0.0
 
         return when {
-            (entryWrapped >= 30.0 && meanKoma < entryWrapped - 2.5) || descBias > 0.28 -> "inici"
-            (entryWrapped <= 16.0 && meanKoma > entryWrapped + 2.5) || descBias < -0.28 -> "cikici"
+            netMove <= -3.5 || descBias > 0.25 -> "inici"
+            netMove >= 3.5 || descBias < -0.25 -> "cikici"
             else -> "cikici-inici"
         }
     }
@@ -553,7 +564,8 @@ class MakamClassifier {
         val forbidden = BooleanArray(BINS) { !nearScale[it] }
         val distBins = makam.ayirtedici.map { KomaSystem.wrapKomaInt(it) * 2 }
         val norm = vectorNorm(template)
-        val created = CachedTemplate(hash, template, forbidden, distBins, norm)
+        val tplProb = normalizeProb(template)
+        val created = CachedTemplate(hash, template, tplProb, forbidden, distBins, norm)
         templateCache[makam.id] = created
         return created
     }

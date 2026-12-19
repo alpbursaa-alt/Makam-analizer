@@ -32,6 +32,7 @@ class ModulationTracker(
     private var activeSegmentStartMs: Long = 0L
     private var activeSegmentHist = DoubleArray(KomaSystem.BINS_PER_OCTAVE)
     private var activeSegmentDevSum = 0.0
+    private var activeSegmentSignedDevSum = 0.0
     private var activeSegmentConfSum = 0L
     private var activeSegmentFrames = 0L
 
@@ -56,6 +57,7 @@ class ModulationTracker(
         activeSegmentStartMs = 0L
         activeSegmentHist.fill(0.0)
         activeSegmentDevSum = 0.0
+        activeSegmentSignedDevSum = 0.0
         activeSegmentConfSum = 0L
         activeSegmentFrames = 0L
         warmupStartMs = -1L
@@ -72,10 +74,16 @@ class ModulationTracker(
         feedEntries.clear()
     }
 
-    fun recordPitchSample(continuousKoma: Double, absDevKoma: Double, currentConf: Int) {
+    fun recordPitchSample(
+        continuousKoma: Double,
+        absDevKoma: Double,
+        currentConf: Int,
+        signedDevKoma: Double = 0.0
+    ) {
         val bin = KomaSystem.komaToBinIndex(continuousKoma)
         activeSegmentHist[bin] += 1.0
         activeSegmentDevSum += absDevKoma
+        activeSegmentSignedDevSum += signedDevKoma
         activeSegmentConfSum += currentConf
         activeSegmentFrames++
     }
@@ -234,6 +242,7 @@ class ModulationTracker(
                     detectedTonicKoma = from.tonicKoma,
                     histogram = activeSegmentHist.copyOf(),
                     avgAbsDeviation = activeSegmentDevSum / activeSegmentFrames,
+                    avgSignedDeviation = activeSegmentSignedDevSum / activeSegmentFrames,
                     avgConfidence = (activeSegmentConfSum / activeSegmentFrames).toInt()
                 )
             )
@@ -242,6 +251,7 @@ class ModulationTracker(
         activeSegmentStartMs = timestampMs
         activeSegmentHist.fill(0.0)
         activeSegmentDevSum = 0.0
+        activeSegmentSignedDevSum = 0.0
         activeSegmentConfSum = 0L
         activeSegmentFrames = 0L
 
@@ -293,6 +303,7 @@ class ModulationTracker(
                     detectedTonicKoma = current.tonicKoma,
                     histogram = existingHist,
                     avgAbsDeviation = if (activeSegmentFrames > 0) activeSegmentDevSum / activeSegmentFrames else 0.0,
+                    avgSignedDeviation = if (activeSegmentFrames > 0) activeSegmentSignedDevSum / activeSegmentFrames else 0.0,
                     avgConfidence = if (activeSegmentFrames > 0) (activeSegmentConfSum / activeSegmentFrames).toInt() else current.confidencePercent
                 )
             )

@@ -35,6 +35,8 @@ import com.example.dsp.PitchFrame
 import com.example.engine.MakamClassifier
 import com.example.engine.ModulationTracker
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,6 +47,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class AnalysisMode { IDLE, LIVE_MIC, FILE_ANALYSIS, TEACH, CALIBRATION }
 
@@ -56,6 +59,7 @@ data class PendingFeedback(
     val modulations: List<ModulationRecord>,
     val sessionHistogram: DoubleArray,
     val avgAbsDeviation: Double,
+    val avgSignedDeviation: Double = 0.0,
     val primaryTonicKoma: Int,
     val primaryTonicName: String,
     val savedAudioPath: String?
@@ -149,6 +153,11 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private val _lastSummary = MutableStateFlow<SessionSummaryUi?>(null)
     val lastSummary: StateFlow<SessionSummaryUi?> = _lastSummary.asStateFlow()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val analysisDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val sessionGeneration = AtomicLong(0L)
+    private val seyirPlayToken = AtomicLong(0L)
+
     private var activeJob: Job? = null
     private var sessionStartedAtMs: Long = 0L
     private var lastClassifyTsMs: Long = -1000L
@@ -166,8 +175,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startLiveMic() {
-        stopCurrentSession(openFeedback = false)
+    private fun resetAnalysisStateLocked() {
         classifier.reset()
         modulationTracker.reset()
         timelineBuffer.clear()
@@ -179,6 +187,11 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         displaySmoothedKoma = Double.NaN
         displaySmoothedDev = 0.0
         lastDisplayVoicedTsMs = -1L
+    }
+
+    fun startLiveMic() {
+        stopCurrentSession(openFeedback = false)
+        val myGen = sessionGeneration.incrementAndGet()
 
         _liveState.update {
             it.copy(
@@ -192,7 +205,9 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(analysisDispatcher) {
+            if (sessionGeneration.get() != myGen) return@launch
+            resetAnalysisStateLocked()
             try {
                 audioEngine.capturePitchStream(
                     confidenceThresholdProvider = { settings.value.confidenceThreshold },
@@ -202,15 +217,18 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     analysisProfileProvider = { settings.value.analysisProfile },
                     saveRawAudio = settings.value.saveRawAudio
                 ).collect { frame ->
+                    if (sessionGeneration.get() != myGen) return@collect
                     handlePitchFrame(frame, AnalysisMode.LIVE_MIC, fileProgress = 0f)
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                _liveState.update {
-                    it.copy(
-                        mode = AnalysisMode.IDLE,
-                        errorMessage = e.message ?: "Mikrofon akışı sırasında hata oluştu."
-                    )
+                if (sessionGeneration.get() == myGen) {
+                    _liveState.update {
+                        it.copy(
+                            mode = AnalysisMode.IDLE,
+                            errorMessage = e.message ?: "Mikrofon akışı sırasında hata oluştu."
+                        )
+                    }
                 }
             }
         }
@@ -218,17 +236,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
 
     fun analyzeAudioFile(uri: Uri, displayName: String?) {
         stopCurrentSession(openFeedback = false)
-        classifier.reset()
-        modulationTracker.reset()
-        timelineBuffer.clear()
-        consecutiveNoisyFrames = 0
-        sessionStartedAtMs = System.currentTimeMillis()
-        lastClassifyTsMs = -1000L
-        lastTimelineTsMs = -100L
-        lastUiUpdateTsMs = -100L
-        displaySmoothedKoma = Double.NaN
-        displaySmoothedDev = 0.0
-        lastDisplayVoicedTsMs = -1L
+        val myGen = sessionGeneration.incrementAndGet()
 
         // Prepare synchronized audio player for post/live listening
         filePlayer.load(uri, displayName)
@@ -245,7 +253,9 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(analysisDispatcher) {
+            if (sessionGeneration.get() != myGen) return@launch
+            resetAnalysisStateLocked()
             try {
                 val cfg = settings.value
                 val finalDurationMs = fileDecoder.analyzeAudioFile(
@@ -256,25 +266,34 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     vibratoSmoothing = cfg.vibratoSmoothing,
                     analysisProfile = cfg.analysisProfile
                 ) { dp ->
+                    if (sessionGeneration.get() != myGen) return@analyzeAudioFile
                     val f = dp.frame
                     if (f != null) {
-                        handlePitchFrame(f, AnalysisMode.FILE_ANALYSIS, fileProgress = dp.progress)
+                        kotlinx.coroutines.withContext(analysisDispatcher) {
+                            if (sessionGeneration.get() == myGen) {
+                                handlePitchFrame(f, AnalysisMode.FILE_ANALYSIS, fileProgress = dp.progress)
+                            }
+                        }
                     } else {
                         _liveState.update { it.copy(fileProgress = dp.progress, elapsedMs = dp.totalDurationMs) }
                     }
                 }
-                finalizeAndPromptFeedback(
-                    sourceType = "file",
-                    endTimestampMs = finalDurationMs.coerceAtLeast(_liveState.value.elapsedMs),
-                    savedAudioPath = null
-                )
+                if (sessionGeneration.get() == myGen) {
+                    finalizeAndPromptFeedbackLocked(
+                        sourceType = "file",
+                        endTimestampMs = finalDurationMs.coerceAtLeast(_liveState.value.elapsedMs),
+                        savedAudioPath = null
+                    )
+                }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                _liveState.update {
-                    it.copy(
-                        mode = AnalysisMode.IDLE,
-                        errorMessage = e.message ?: "Ses dosyası çözümlenemedi."
-                    )
+                if (sessionGeneration.get() == myGen) {
+                    _liveState.update {
+                        it.copy(
+                            mode = AnalysisMode.IDLE,
+                            errorMessage = e.message ?: "Ses dosyası çözümlenemedi."
+                        )
+                    }
                 }
             }
         }
@@ -336,6 +355,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopSampleSeyir() {
+        seyirPlayToken.incrementAndGet()
         synthesizer.stopSeyir()
         _liveState.update { it.copy(isPlayingSeyir = false) }
         _playbackState.update {
@@ -356,6 +376,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             stopSampleSeyir()
             return
         }
+        val myToken = seyirPlayToken.incrementAndGet()
         val cfg = settings.value
         _liveState.update { it.copy(isPlayingSeyir = true) }
         _playbackState.update {
@@ -375,29 +396,33 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             referenceA4Hz = cfg.referenceA4Hz,
             ahenkOffsetKoma = cfg.ahenk.offsetKoma,
             onProgress = { perdeName, relKoma, progress ->
-                _playbackState.update {
-                    if (it.playingMakamId == makam.id) {
-                        it.copy(
-                            activePerdeName = perdeName,
-                            activeKoma = relKoma,
-                            progress = progress
-                        )
-                    } else it
+                if (seyirPlayToken.get() == myToken) {
+                    _playbackState.update {
+                        if (it.playingMakamId == makam.id) {
+                            it.copy(
+                                activePerdeName = perdeName,
+                                activeKoma = relKoma,
+                                progress = progress
+                            )
+                        } else it
+                    }
                 }
             }
         ) {
-            _liveState.update { it.copy(isPlayingSeyir = false) }
-            _playbackState.update {
-                if (it.playingMakamId == makam.id) {
-                    it.copy(
-                        isPlayingSeyir = false,
-                        playingMakamId = null,
-                        playingMakamName = null,
-                        activePerdeName = null,
-                        activeKoma = null,
-                        progress = 0f
-                    )
-                } else it
+            if (seyirPlayToken.get() == myToken) {
+                _liveState.update { it.copy(isPlayingSeyir = false) }
+                _playbackState.update {
+                    if (it.playingMakamId == makam.id) {
+                        it.copy(
+                            isPlayingSeyir = false,
+                            playingMakamId = null,
+                            playingMakamName = null,
+                            activePerdeName = null,
+                            activeKoma = null,
+                            progress = 0f
+                        )
+                    } else it
+                }
             }
         }
     }
@@ -425,12 +450,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startTeachMode(makam: Makam, goalSec: Int = 60) {
         stopCurrentSession(openFeedback = false)
-        classifier.reset()
-        modulationTracker.reset()
-        timelineBuffer.clear()
-        sessionStartedAtMs = System.currentTimeMillis()
-        lastTimelineTsMs = -100L
-        lastUiUpdateTsMs = -100L
+        val myGen = sessionGeneration.incrementAndGet()
 
         _liveState.update {
             it.copy(
@@ -442,7 +462,9 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(analysisDispatcher) {
+            if (sessionGeneration.get() != myGen) return@launch
+            resetAnalysisStateLocked()
             try {
                 audioEngine.capturePitchStream(
                     confidenceThresholdProvider = { settings.value.confidenceThreshold },
@@ -452,15 +474,18 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     analysisProfileProvider = { settings.value.analysisProfile },
                     saveRawAudio = false
                 ).collect { frame ->
+                    if (sessionGeneration.get() != myGen) return@collect
                     handleTeachFrame(frame, makam)
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                _liveState.update {
-                    it.copy(
-                        mode = AnalysisMode.IDLE,
-                        errorMessage = e.message ?: "Öğret modu başlatılamadı."
-                    )
+                if (sessionGeneration.get() == myGen) {
+                    _liveState.update {
+                        it.copy(
+                            mode = AnalysisMode.IDLE,
+                            errorMessage = e.message ?: "Öğret modu başlatılamadı."
+                        )
+                    }
                 }
             }
         }
@@ -468,19 +493,31 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
 
     fun finishTeachModeAndSave() {
         val target = _liveState.value.teachTargetMakam
-        val durationSec = classifier.getTotalVoicedSeconds().coerceAtLeast(_liveState.value.elapsedMs / 1000.0)
-        val rawHist = classifier.getSessionHistogramCopy()
-        val bias = classifier.getAverageSignedDeviation()
+        val fallbackElapsedSec = _liveState.value.elapsedMs / 1000.0
         stopCurrentSession(openFeedback = false)
 
-        if (target == null || rawHist.sum() < 5.0) {
+        if (target == null) {
             showToast("Yeterli ses verisi toplanamadı. En az birkaç saniye okuyun.")
             return
         }
 
-        viewModelScope.launch {
-            val dominantBin = rawHist.indices.maxByOrNull { rawHist[it] } ?: 0
-            val alignedHist = shiftHistogram(rawHist, dominantBin)
+        // Snapshot histogram, duration, bias, and align to target makam's detected KARAR
+        // (not the raw peak bin, which is often güçlü rather than karar).
+        viewModelScope.launch(analysisDispatcher) {
+            val rawHist = classifier.getSessionHistogramCopy()
+            val durationSec = classifier.getTotalVoicedSeconds().coerceAtLeast(fallbackElapsedSec)
+            val bias = classifier.getAverageSignedDeviation()
+            if (rawHist.sum() < 5.0) {
+                showToast("Yeterli ses verisi toplanamadı. En az birkaç saniye okuyun.")
+                return@launch
+            }
+            val detectedTonicKoma = classifier.classify(
+                makams = listOf(target),
+                personalTemplates = emptyMap(),
+                useShortWindow = false,
+                profile = settings.value.analysisProfile
+            ).firstOrNull()?.tonicKoma ?: target.varsayilanKararPerde
+            val alignedHist = shiftHistogram(rawHist, detectedTonicKoma * 2)
 
             repository.recordLearningEvent(
                 makam = target,
@@ -513,15 +550,16 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startCalibration20s() {
         stopCurrentSession(openFeedback = false)
-        classifier.reset()
-        sessionStartedAtMs = System.currentTimeMillis()
+        val myGen = sessionGeneration.incrementAndGet()
         _liveState.update {
             it.copy(
                 mode = AnalysisMode.CALIBRATION,
                 calibrationElapsedSec = 0
             )
         }
-        activeJob = viewModelScope.launch {
+        activeJob = viewModelScope.launch(analysisDispatcher) {
+            if (sessionGeneration.get() != myGen) return@launch
+            resetAnalysisStateLocked()
             try {
                 audioEngine.capturePitchStream(
                     confidenceThresholdProvider = { settings.value.confidenceThreshold },
@@ -531,6 +569,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     analysisProfileProvider = { settings.value.analysisProfile },
                     saveRawAudio = false
                 ).collect { frame ->
+                    if (sessionGeneration.get() != myGen) return@collect
                     val elapsedSec = (frame.timestampMs / 1000L).toInt()
                     val cfg = settings.value
                     var reading: KomaSystem.KomaReading? = null
@@ -556,19 +595,23 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     if (elapsedSec >= 20) {
-                        completeCalibration()
+                        completeCalibrationLocked(myGen)
                     }
                 }
             } catch (_: CancellationException) {
             } catch (e: Exception) {
-                _liveState.update {
-                    it.copy(mode = AnalysisMode.IDLE, errorMessage = e.message)
+                if (sessionGeneration.get() == myGen) {
+                    _liveState.update {
+                        it.copy(mode = AnalysisMode.IDLE, errorMessage = e.message)
+                    }
                 }
             }
         }
     }
 
-    private fun completeCalibration() {
+    private fun completeCalibrationLocked(myGen: Long) {
+        if (sessionGeneration.get() != myGen) return
+        sessionGeneration.incrementAndGet()
         val bias = classifier.getAverageSignedDeviation().coerceIn(-1.5, 1.5)
         val perKomaMap = classifier.getMeasuredPerKomaBias()
         val calibratedCount = perKomaMap.count { kotlin.math.abs(it) > 0.02 }
@@ -598,15 +641,22 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         val prevMode = _liveState.value.mode
         val endMs = _liveState.value.elapsedMs
         val savedPath = audioEngine.lastSavedAudioPath
+        sessionGeneration.incrementAndGet()
         activeJob?.cancel()
         activeJob = null
 
         if (openFeedback && (prevMode == AnalysisMode.LIVE_MIC || prevMode == AnalysisMode.FILE_ANALYSIS) && endMs >= 2500L) {
-            finalizeAndPromptFeedback(
-                sourceType = if (prevMode == AnalysisMode.FILE_ANALYSIS) "file" else "mic",
-                endTimestampMs = endMs,
-                savedAudioPath = if (settings.value.saveRawAudio) savedPath else null
-            )
+            val sourceType = if (prevMode == AnalysisMode.FILE_ANALYSIS) "file" else "mic"
+            val audioPath = if (settings.value.saveRawAudio) savedPath else null
+            // Serialized on analysisDispatcher (FIFO) so it runs strictly after any in-flight frame
+            // and strictly before any subsequent session's reset.
+            viewModelScope.launch(analysisDispatcher) {
+                finalizeAndPromptFeedbackLocked(
+                    sourceType = sourceType,
+                    endTimestampMs = endMs,
+                    savedAudioPath = audioPath
+                )
+            }
         } else {
             if (!settings.value.saveRawAudio && savedPath != null) {
                 try { File(savedPath).delete() } catch (_: Exception) {}
@@ -665,7 +715,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             modulationTracker.recordPitchSample(
                 continuousKoma = rawReading.continuousKoma,
                 absDevKoma = kotlin.math.abs(rawReading.deviationKoma),
-                currentConf = curMod.activeConfidence
+                currentConf = curMod.activeConfidence,
+                signedDevKoma = rawReading.deviationKoma
             )
             if (frame.timestampMs - lastTimelineTsMs >= 55L) {
                 lastTimelineTsMs = frame.timestampMs
@@ -771,7 +822,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun finalizeAndPromptFeedback(
+    private fun finalizeAndPromptFeedbackLocked(
         sourceType: String,
         endTimestampMs: Long,
         savedAudioPath: String?
@@ -781,6 +832,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         val modSnap = _liveState.value.modulation
         val topCand = _liveState.value.topCandidates.firstOrNull()
         val avgDev = classifier.getAverageAbsDeviation()
+        val avgSignedDev = classifier.getAverageSignedDeviation()
 
         _liveState.update { it.copy(mode = AnalysisMode.IDLE, isNoisyEnvironment = false) }
 
@@ -797,6 +849,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     detectedTonicKoma = topCand.tonicKoma,
                     histogram = sessionHist,
                     avgAbsDeviation = avgDev,
+                    avgSignedDeviation = avgSignedDev,
                     avgConfidence = topCand.confidencePercent
                 )
             )
@@ -820,6 +873,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             modulations = modulationTracker.modulationRecords.toList(),
             sessionHistogram = sessionHist,
             avgAbsDeviation = avgDev,
+            avgSignedDeviation = avgSignedDev,
             primaryTonicKoma = modSnap.activeTonicKoma,
             primaryTonicName = if (modSnap.activeTonicName != "—") modSnap.activeTonicName else (topCand?.tonicName ?: "Dügâh"),
             savedAudioPath = savedAudioPath
@@ -847,7 +901,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                         histogram = aligned,
                         durationSec = segDurSec,
                         weightMultiplier = weight,
-                        avgBiasKoma = seg.avgAbsDeviation,
+                        avgBiasKoma = seg.avgSignedDeviation,
                         source = source
                     )
 

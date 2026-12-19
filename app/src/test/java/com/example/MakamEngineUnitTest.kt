@@ -425,4 +425,97 @@ class MakamEngineUnitTest {
             calmDelta <= fastDelta
         )
     }
+
+    @Test
+    fun harmonicInstrumentModePreservesFundamentalWithoutOctaveDrop() {
+        val sr = PitchTracker.TARGET_SAMPLE_RATE
+        val tracker = PitchTracker(sr)
+
+        // 220 Hz pure tone must NOT drop to 110 Hz
+        val pcm220 = FloatArray(PitchTracker.FRAME_SIZE) { i ->
+            (0.65 * sin(2.0 * PI * 220.0 * i / sr)).toFloat()
+        }
+        val f220 = tracker.processFrame(
+            pcm220, 0, 100L,
+            confidenceThreshold = 0.70,
+            engineMode = com.example.data.PitchEngineMode.HARMONIC_INSTRUMENT,
+            vibratoSmoothing = false
+        )
+        assertTrue("Expected voiced 220 Hz in harmonic mode", f220.isVoiced)
+        assertTrue("220 Hz harmonic mode dropped octave: ${f220.freqHz}", abs(f220.freqHz - 220.0) < 3.0)
+
+        // 392 Hz harmonic-rich tone (fundamental + 2nd + 3rd harmonic) must NOT drop to 196 Hz
+        tracker.reset()
+        val pcm392 = FloatArray(PitchTracker.FRAME_SIZE) { i ->
+            val t = i.toDouble() / sr
+            (0.50 * sin(2.0 * PI * 392.0 * t) +
+                0.28 * sin(2.0 * PI * 784.0 * t) +
+                0.15 * sin(2.0 * PI * 1176.0 * t)).toFloat()
+        }
+        val f392 = tracker.processFrame(
+            pcm392, 0, 200L,
+            confidenceThreshold = 0.70,
+            engineMode = com.example.data.PitchEngineMode.HARMONIC_INSTRUMENT,
+            vibratoSmoothing = false
+        )
+        assertTrue("Expected voiced 392 Hz in harmonic mode", f392.isVoiced)
+        assertTrue("392 Hz harmonic mode dropped octave: ${f392.freqHz}", abs(f392.freqHz - 392.0) < 4.0)
+    }
+
+    @Test
+    fun entryRegisterAndDescendingContourSeparateMahurWhenTransposed() {
+        val cargah = Makam(
+            id = "cargah", ad = "Çargâh", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.9, 0.45, 0.6, 0.65),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(18, 31), varsayilanKararPerde = 0
+        )
+        val mahur = Makam(
+            id = "mahur", ad = "Mahur", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.72, 0.45, 0.62, 0.92),
+            guclu = 53, seyir = "inici", ayirtedici = listOf(18, 53), varsayilanKararPerde = 0
+        )
+
+        // Transposed +14 komas and +53 komas (one octave higher)
+        for (shift in listOf(14.0, 53.0)) {
+            val classifier = MakamClassifier()
+            val phrase = listOf(53, 53, 53, 49, 49, 40, 40, 31, 22, 18, 9, 0, 0, 0)
+            var t = 0L
+            for (rep in 0..3) {
+                for (n in phrase) {
+                    val koma = shift + n
+                    classifier.addObservation(
+                        timestampMs = t,
+                        freqHz = KomaSystem.komaToFreq(koma),
+                        confidence = 0.92,
+                        continuousKoma = koma,
+                        deviationKoma = 0.0
+                    )
+                    t += 150L
+                }
+            }
+            val top = classifier.classify(listOf(cargah, mahur), emptyMap())
+            assertTrue(top.isNotEmpty())
+            assertEquals("Expected mahur for shift=$shift", "mahur", top.first().makam.id)
+        }
+    }
+
+    @Test
+    fun modulationTrackerPreservesSignedDeviationInSegments() {
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48)
+        )
+        val tracker = ModulationTracker(minHoldMs = 1000L, initialWarmupMs = 0L)
+        val cand = MakamCandidate(rast, 0, "Rast", 0.88, 88, 0.0)
+        val hist = DoubleArray(106)
+        tracker.update(0L, listOf(cand), listOf(cand), hist)
+        repeat(10) {
+            tracker.recordPitchSample(continuousKoma = 17.0, absDevKoma = 0.35, currentConf = 88, signedDevKoma = -0.35)
+        }
+        val segments = tracker.finalizeSegments(3000L)
+        assertEquals(1, segments.size)
+        assertEquals(0.35, segments[0].avgAbsDeviation, 0.001)
+        assertEquals(-0.35, segments[0].avgSignedDeviation, 0.001)
+    }
 }

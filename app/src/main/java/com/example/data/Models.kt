@@ -91,6 +91,7 @@ data class SessionSegment(
     val confirmedMakamName: String? = null,
     val histogram: DoubleArray = DoubleArray(KomaSystem.BINS_PER_OCTAVE),
     val avgAbsDeviation: Double = 0.0,
+    val avgSignedDeviation: Double = 0.0,
     val avgConfidence: Int = 0
 )
 
@@ -333,6 +334,7 @@ object JsonCodec {
                 put("confirmedMakamId", s.confirmedMakamId ?: JSONObject.NULL)
                 put("confirmedMakamName", s.confirmedMakamName ?: JSONObject.NULL)
                 put("avgAbsDeviation", s.avgAbsDeviation)
+                put("avgSignedDeviation", s.avgSignedDeviation)
                 put("avgConfidence", s.avgConfidence)
             })
         }
@@ -356,6 +358,7 @@ object JsonCodec {
                         confirmedMakamId = if (o.isNull("confirmedMakamId")) null else o.optString("confirmedMakamId"),
                         confirmedMakamName = if (o.isNull("confirmedMakamName")) null else o.optString("confirmedMakamName"),
                         avgAbsDeviation = o.optDouble("avgAbsDeviation", 0.0),
+                        avgSignedDeviation = o.optDouble("avgSignedDeviation", 0.0),
                         avgConfidence = o.optInt("avgConfidence", 0)
                     )
                 )

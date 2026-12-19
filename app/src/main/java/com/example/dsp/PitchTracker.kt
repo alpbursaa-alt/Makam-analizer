@@ -153,16 +153,26 @@ class PitchTracker(
             bestCmnd = minVal
         }
 
-        // Harmonic/Subharmonic verification for plucked/bowed Turkish instruments
+        // Harmonic/Subharmonic verification for plucked/bowed Turkish instruments:
+        // Only jump to 2*tau or 3*tau when the subharmonic dip is *substantially* deeper
+        // than bestTau (indicating bestTau locked onto a weaker 2nd/3rd harmonic rather than
+        // the true fundamental). Clean periodic waves have cmnd[2*T] ≈ cmnd[T], which must
+        // NOT be shifted down an octave.
         if (engineMode == PitchEngineMode.HARMONIC_INSTRUMENT && bestTau in (minTau + 1) until maxTau) {
             val doubleTau = bestTau * 2
             val tripleTau = bestTau * 3
-            if (doubleTau < maxTau && cmndBuffer[doubleTau] <= cmndBuffer[bestTau] * 1.35 + 0.03) {
+            if (doubleTau < maxTau - 1 &&
+                cmndBuffer[doubleTau] < 0.14 &&
+                cmndBuffer[doubleTau] < bestCmnd * 0.72
+            ) {
                 bestTau = doubleTau
-                bestCmnd = minOf(bestCmnd, cmndBuffer[doubleTau])
-            } else if (tripleTau < maxTau && cmndBuffer[tripleTau] < 0.14 && cmndBuffer[tripleTau] < cmndBuffer[bestTau] * 1.15) {
+                bestCmnd = cmndBuffer[doubleTau]
+            } else if (tripleTau < maxTau - 1 &&
+                cmndBuffer[tripleTau] < 0.12 &&
+                cmndBuffer[tripleTau] < bestCmnd * 0.65
+            ) {
                 bestTau = tripleTau
-                bestCmnd = minOf(bestCmnd, cmndBuffer[tripleTau])
+                bestCmnd = cmndBuffer[tripleTau]
             }
         }
 

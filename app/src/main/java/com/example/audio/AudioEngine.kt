@@ -13,6 +13,7 @@ import com.example.dsp.PitchFrame
 import com.example.dsp.PitchTracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -109,9 +110,27 @@ class AudioEngine(private val context: Context) {
             }
 
             val linearFrame = FloatArray(PitchTracker.FRAME_SIZE)
+            var consecutiveZeroReads = 0
             while (currentCoroutineContext().isActive) {
                 val readCount = audioRecord.read(readShorts, 0, readShorts.size)
-                if (readCount <= 0) continue
+                if (readCount < 0) {
+                    val reason = when (readCount) {
+                        AudioRecord.ERROR_DEAD_OBJECT -> "Mikrofon bağlantısı kesildi (başka bir uygulama kullanıyor olabilir)."
+                        AudioRecord.ERROR_INVALID_OPERATION -> "Mikrofon kaydı geçersiz duruma geçti."
+                        AudioRecord.ERROR_BAD_VALUE -> "Mikrofon okuma parametreleri geçersiz."
+                        else -> "Mikrofon okuma hatası (kod: $readCount)."
+                    }
+                    throw IllegalStateException(reason)
+                }
+                if (readCount == 0) {
+                    consecutiveZeroReads++
+                    if (consecutiveZeroReads >= 40) {
+                        throw IllegalStateException("Mikrofondan ses verisi alınamıyor.")
+                    }
+                    delay(10L)
+                    continue
+                }
+                consecutiveZeroReads = 0
 
                 if (wavOut != null) {
                     val bb = ByteBuffer.allocate(readCount * 2).order(ByteOrder.LITTLE_ENDIAN)
