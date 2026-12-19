@@ -38,7 +38,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Verified
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -457,7 +457,7 @@ fun ListenScreen(
                         onClick = { onToggleDrone(demoMakam) },
                         leadingIcon = {
                             Icon(
-                                imageVector = if (state.isDroneActive) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                                imageVector = if (state.isDroneActive) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
                                 contentDescription = null,
                                 modifier = Modifier.size(16.dp)
                             )

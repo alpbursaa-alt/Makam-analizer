@@ -287,13 +287,13 @@ class MakamClassifier {
             if (cached == null && !hasPersonal) continue
 
             val personalWeight = if (hasPersonal) {
-                val pDurMin = personal!!.totalDurationSec / 60.0
+                val pDurMin = personal.totalDurationSec / 60.0
                 if (cached == null) 1.0
                 else (0.50 + (pDurMin / 20.0) * 0.20).coerceIn(0.50, 0.70)
             } else 0.0
             val theoWeight = 1.0 - personalWeight
-            val personalNorm = if (hasPersonal) vectorNorm(personal!!.histogram) else 0.0
-            val personalProb = if (hasPersonal) normalizeProb(personal!!.histogram) else null
+            val personalNorm = if (hasPersonal) vectorNorm(personal.histogram) else 0.0
+            val personalProb = if (hasPersonal) normalizeProb(personal.histogram) else null
 
             var bestScore = Double.NEGATIVE_INFINITY
             var bestTonic = makam.varsayilanKararPerde
@@ -322,7 +322,7 @@ class MakamClassifier {
                 if (hasPersonal && personalProb != null && personalNorm > 1e-9) {
                     var dot = 0.0
                     for (b in 0 until BINS) {
-                        dot += observed[(b + shiftBins) % BINS] * personal!!.histogram[b]
+                        dot += observed[(b + shiftBins) % BINS] * personal.histogram[b]
                     }
                     val cos = (dot / (obsNorm * personalNorm)).coerceIn(0.0, 1.0)
                     val jsSim = 1.0 - jensenShannonDivergenceShifted(obsProb, personalProb, shiftBins)

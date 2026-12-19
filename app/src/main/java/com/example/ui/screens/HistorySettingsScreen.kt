@@ -25,7 +25,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.CompareArrows
+import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,11 +35,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -102,7 +102,7 @@ fun HistorySettingsScreen(
     val dateFmt = remember { SimpleDateFormat("dd MMM HH:mm", Locale.forLanguageTag("tr")) }
 
     Column(modifier = modifier.fillMaxSize()) {
-        TabRow(
+        PrimaryTabRow(
             selectedTabIndex = tabIndex,
             containerColor = ObsidianSurface,
             contentColor = BrassGold
@@ -177,7 +177,7 @@ fun HistorySettingsScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = IznikTurquoise)
+                                        Icon(Icons.AutoMirrored.Rounded.CompareArrows, contentDescription = null, tint = IznikTurquoise)
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text("Oturum Karşılaştırması", style = MaterialTheme.typography.titleMedium)
                                     }
