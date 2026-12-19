@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.School
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -44,6 +45,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -56,15 +58,19 @@ import com.example.R
 import com.example.data.AppSettings
 import com.example.data.JsonCodec
 import com.example.data.PersonalTemplate
+import com.example.data.PitchEngineMode
 import com.example.data.db.LearningEventEntity
 import com.example.data.db.SessionEntity
 import com.example.data.formatDurationMmSs
 import com.example.dsp.KomaSystem
+import com.example.ui.components.KomaHistogramChart
 import com.example.ui.theme.AnatolianRose
 import com.example.ui.theme.BrassGold
+import com.example.ui.theme.BrassGoldContainer
 import com.example.ui.theme.DimSlateText
 import com.example.ui.theme.EmeraldConfirm
 import com.example.ui.theme.EmeraldContainer
+import com.example.ui.theme.IznikContainer
 import com.example.ui.theme.IznikTurquoise
 import com.example.ui.theme.MutedStoneText
 import com.example.ui.theme.ObsidianOutlineSubtle
@@ -92,6 +98,7 @@ fun HistorySettingsScreen(
 ) {
     var tabIndex by remember { mutableIntStateOf(0) }
     var showResetConfirm by remember { mutableStateOf(false) }
+    val selectedCompareIds = remember { mutableStateListOf<Long>() }
     val dateFmt = remember { SimpleDateFormat("dd MMM HH:mm", Locale.forLanguageTag("tr")) }
 
     Column(modifier = modifier.fillMaxSize()) {
@@ -151,6 +158,54 @@ fun HistorySettingsScreen(
                     }
                 }
 
+                if (selectedCompareIds.size == 2) {
+                    val sA = sessions.find { it.id == selectedCompareIds[0] }
+                    val sB = sessions.find { it.id == selectedCompareIds[1] }
+                    if (sA != null && sB != null) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(ObsidianSurfaceHigh, RoundedCornerShape(18.dp))
+                                    .border(1.dp, IznikTurquoise.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                                    .padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(Icons.Rounded.CompareArrows, contentDescription = null, tint = IznikTurquoise)
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Oturum Karşılaştırması", style = MaterialTheme.typography.titleMedium)
+                                    }
+                                    TextButton(onClick = { selectedCompareIds.clear() }) { Text("Kapat") }
+                                }
+                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(sA.primaryMakamName, style = MaterialTheme.typography.labelLarge, color = BrassGold)
+                                        Text("${formatDurationMmSs(sA.durationMs)} · Sapma ${String.format(Locale.US, "%.2f", sA.avgAbsDeviation)} k", style = MaterialTheme.typography.labelSmall, color = MutedStoneText)
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(sB.primaryMakamName, style = MaterialTheme.typography.labelLarge, color = IznikTurquoise)
+                                        Text("${formatDurationMmSs(sB.durationMs)} · Sapma ${String.format(Locale.US, "%.2f", sB.avgAbsDeviation)} k", style = MaterialTheme.typography.labelSmall, color = MutedStoneText)
+                                    }
+                                }
+                                KomaHistogramChart(
+                                    histogram106 = remember(sA.histogramJson) { JsonCodec.jsonToDoubleArray(sA.histogramJson) },
+                                    title = "1) ${sA.primaryMakamName} (${dateFmt.format(Date(sA.startedAtMs))})"
+                                )
+                                KomaHistogramChart(
+                                    histogram106 = remember(sB.histogramJson) { JsonCodec.jsonToDoubleArray(sB.histogramJson) },
+                                    title = "2) ${sB.primaryMakamName} (${dateFmt.format(Date(sB.startedAtMs))})"
+                                )
+                            }
+                        }
+                    }
+                }
+
                 if (sessions.isEmpty()) {
                     item {
                         EmptyStateCard("Henüz tamamlanmış oturum yok. Canlı mikrofon veya ses dosyası analizinden sonra icra özetleri burada saklanır.")
@@ -159,11 +214,16 @@ fun HistorySettingsScreen(
                     items(sessions, key = { it.id }) { s ->
                         val mods = remember(s.modulationsJson) { JsonCodec.jsonToModulations(s.modulationsJson) }
                         val segs = remember(s.segmentsJson) { JsonCodec.jsonToSegments(s.segmentsJson) }
+                        val isSelectedForCompare = s.id in selectedCompareIds
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(ObsidianSurface, RoundedCornerShape(18.dp))
-                                .border(1.dp, ObsidianOutlineSubtle, RoundedCornerShape(18.dp))
+                                .border(
+                                    1.dp,
+                                    if (isSelectedForCompare) IznikTurquoise else ObsidianOutlineSubtle,
+                                    RoundedCornerShape(18.dp)
+                                )
                                 .padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -178,6 +238,20 @@ fun HistorySettingsScreen(
                                         text = "${dateFmt.format(Date(s.startedAtMs))} · ${formatDurationMmSs(s.durationMs)} · ${if (s.sourceType == "file") "Dosya" else "Mikrofon"}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MutedStoneText
+                                    )
+                                }
+                                if (sessions.size >= 2) {
+                                    FilterChip(
+                                        selected = isSelectedForCompare,
+                                        onClick = {
+                                            if (isSelectedForCompare) {
+                                                selectedCompareIds.remove(s.id)
+                                            } else {
+                                                if (selectedCompareIds.size >= 2) selectedCompareIds.removeAt(0)
+                                                selectedCompareIds.add(s.id)
+                                            }
+                                        },
+                                        label = { Text("Kıyas", style = MaterialTheme.typography.labelSmall) }
                                     )
                                 }
                                 IconButton(onClick = { onDeleteSession(s) }) {
@@ -413,6 +487,43 @@ fun HistorySettingsScreen(
                                     label = { Text(vr.label) }
                                 )
                             }
+                        }
+                    }
+                }
+
+                item {
+                    SettingCard(title = "Perde Algılama Motoru") {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            PitchEngineMode.entries.forEach { m ->
+                                FilterChip(
+                                    selected = settings.pitchEngineMode == m,
+                                    onClick = { onUpdateSettings { it.copy(pitchEngineMode = m) } },
+                                    label = { Text(if (m == PitchEngineMode.PYIN_FAST) "pYIN · Vokal" else "Harmonik · Çalgı") }
+                                )
+                            }
+                        }
+                        Text(
+                            text = settings.pitchEngineMode.desc,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedStoneText
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text("Vibrato / nağme yumuşatma", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "Gırtlak nağmelerinde ibrenin titremesini azaltır.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DimSlateText
+                                )
+                            }
+                            Switch(
+                                checked = settings.vibratoSmoothing,
+                                onCheckedChange = { checked -> onUpdateSettings { it.copy(vibratoSmoothing = checked) } }
+                            )
                         }
                     }
                 }

@@ -3,38 +3,53 @@ package com.example.ui.components
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.toColorInt
 import com.example.R
+import com.example.data.Makam
 import com.example.data.TimelinePoint
+import com.example.dsp.KomaSystem
+import com.example.ui.theme.AnatolianRose
 import com.example.ui.theme.BrassGold
 import com.example.ui.theme.DimSlateText
+import com.example.ui.theme.IznikTurquoise
 import com.example.ui.theme.MutedStoneText
 import com.example.ui.theme.ObsidianOutlineSubtle
 import com.example.ui.theme.ObsidianSurface
@@ -56,16 +71,20 @@ private val TIMELINE_GUIDES = listOf(
 @Composable
 fun PitchTimelineCanvas(
     points: List<TimelinePoint>,
+    activeMakam: Makam? = null,
+    activeTonicKoma: Int = 0,
+    playbackCursorFraction: Float? = null,
     modifier: Modifier = Modifier,
-    heightDp: Int = 188
+    heightDp: Int = 192
 ) {
     val textMeasurer = rememberTextMeasurer()
     val cd = stringResource(R.string.cd_pitch_timeline)
-    val labelStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 9.sp,
-        color = DimSlateText
-    )
+    val labelStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, color = DimSlateText)
     val emptyTextStyle = MaterialTheme.typography.bodyMedium.copy(color = DimSlateText)
+    val dashedEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
+
+    // Allow subtle horizontal pan to inspect earlier phrases when zoomed/long
+    var scrollOffsetPx by remember { mutableFloatStateOf(0f) }
 
     Column(
         modifier = modifier
@@ -87,17 +106,30 @@ fun PitchTimelineCanvas(
                 style = MaterialTheme.typography.labelLarge,
                 color = MutedStoneText
             )
-            Text(
-                text = if (points.isEmpty()) "53 koma · oktav içi" else "${points.size} örnek",
-                style = MaterialTheme.typography.labelSmall,
-                color = DimSlateText
-            )
+            if (activeMakam != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    LegendDot(BrassGold, "Karar")
+                    LegendDot(IznikTurquoise, "Güçlü")
+                    LegendDot(AnatolianRose, "Ayırt.")
+                }
+            } else {
+                Text(
+                    text = if (points.isEmpty()) "53 koma · oktav içi" else "${points.size} örnek",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = DimSlateText
+                )
+            }
         }
 
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(heightDp.dp)
+                .pointerInput(points.size) {
+                    detectHorizontalDragGestures { _, dragAmount ->
+                        scrollOffsetPx = (scrollOffsetPx + dragAmount).coerceIn(-400f, 400f)
+                    }
+                }
         ) {
             val leftMargin = 38.dp.toPx()
             val chartW = (size.width - leftMargin - 8.dp.toPx()).coerceAtLeast(10f)
@@ -132,7 +164,6 @@ fun PitchTimelineCanvas(
                         topLeft = Offset(x0, topPad),
                         size = Size((x1 - x0).coerceAtLeast(2f), chartH)
                     )
-                    // Subtle top marker stripe
                     drawRect(
                         color = bandColor.copy(alpha = 0.72f),
                         topLeft = Offset(x0, topPad),
@@ -146,10 +177,10 @@ fun PitchTimelineCanvas(
             for (g in TIMELINE_GUIDES) {
                 val y = yForKoma(g.koma)
                 drawLine(
-                    color = ObsidianOutlineSubtle.copy(alpha = 0.9f),
+                    color = ObsidianOutlineSubtle.copy(alpha = 0.8f),
                     start = Offset(leftMargin, y),
                     end = Offset(size.width - 4.dp.toPx(), y),
-                    strokeWidth = if (g.koma == 0.0 || g.koma == 31.0) 1.2.dp.toPx() else 0.7.dp.toPx()
+                    strokeWidth = 0.7.dp.toPx()
                 )
                 drawText(
                     textMeasurer = textMeasurer,
@@ -159,9 +190,39 @@ fun PitchTimelineCanvas(
                 )
             }
 
-            // 3. Pitch trace (breaking line across octave jumps so piano-roll stays crisp)
+            // 3. Active Makam Guide Overlay (Karar, Güçlü, Ayırt edici perde!)
+            if (activeMakam != null) {
+                val kararY = yForKoma(activeTonicKoma.toDouble())
+                drawLine(
+                    color = BrassGold.copy(alpha = 0.75f),
+                    start = Offset(leftMargin, kararY),
+                    end = Offset(size.width - 4.dp.toPx(), kararY),
+                    strokeWidth = 1.6.dp.toPx(),
+                    pathEffect = dashedEffect
+                )
+                val gucluY = yForKoma(KomaSystem.wrapKomaInt(activeTonicKoma + activeMakam.guclu).toDouble())
+                drawLine(
+                    color = IznikTurquoise.copy(alpha = 0.75f),
+                    start = Offset(leftMargin, gucluY),
+                    end = Offset(size.width - 4.dp.toPx(), gucluY),
+                    strokeWidth = 1.4.dp.toPx(),
+                    pathEffect = dashedEffect
+                )
+                for (d in activeMakam.ayirtedici) {
+                    val dY = yForKoma(KomaSystem.wrapKomaInt(activeTonicKoma + d).toDouble())
+                    drawLine(
+                        color = AnatolianRose.copy(alpha = 0.65f),
+                        start = Offset(leftMargin, dY),
+                        end = Offset(size.width - 4.dp.toPx(), dY),
+                        strokeWidth = 1.2.dp.toPx(),
+                        pathEffect = dashedEffect
+                    )
+                }
+            }
+
+            // 4. Pitch trace
             if (points.isEmpty()) {
-                val emptyText = "Okumaya başladığınızda perde çizgisi ve makam bantları burada akar."
+                val emptyText = "Okumaya başladığınızda perde çizgisi ve makam rehberi burada akar."
                 val measured = textMeasurer.measure(emptyText, emptyTextStyle)
                 drawText(
                     textLayoutResult = measured,
@@ -189,7 +250,6 @@ fun PitchTimelineCanvas(
                     prevWrapped = wrapped
                 }
 
-                // Soft underglow
                 drawPath(
                     path = path,
                     color = BrassGold.copy(alpha = 0.24f),
@@ -201,7 +261,6 @@ fun PitchTimelineCanvas(
                     style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
 
-                // Current head marker
                 val last = points.last()
                 val lastX = leftMargin + chartW
                 val lastY = yForKoma(last.continuousKoma)
@@ -209,6 +268,31 @@ fun PitchTimelineCanvas(
                 drawCircle(color = headColor.copy(alpha = 0.30f), radius = 9.dp.toPx(), center = Offset(lastX, lastY))
                 drawCircle(color = headColor, radius = 4.2.dp.toPx(), center = Offset(lastX, lastY))
             }
+
+            // 5. Synchronized file playback cursor
+            if (playbackCursorFraction != null) {
+                val cx = leftMargin + playbackCursorFraction.coerceIn(0f, 1f) * chartW
+                drawLine(
+                    color = Color.White.copy(alpha = 0.90f),
+                    start = Offset(cx, topPad),
+                    end = Offset(cx, topPad + chartH),
+                    strokeWidth = 2.dp.toPx()
+                )
+                drawCircle(
+                    color = Color.White,
+                    radius = 4.dp.toPx(),
+                    center = Offset(cx, topPad)
+                )
+            }
         }
+    }
+}
+
+@Composable
+private fun LegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(modifier = Modifier.size(6.dp).background(color, CircleShape))
+        Spacer(modifier = Modifier.width(3.dp))
+        Text(text = label, style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp), color = MutedStoneText)
     }
 }

@@ -127,4 +127,72 @@ class MakamEngineUnitTest {
         assertEquals("hicaz", snap8s.activeMakam?.id)
         assertNotEquals(snap0.activeMakam?.id, snap8s.activeMakam?.id)
     }
+
+    @Test
+    fun entryRegisterAndDescendingContourSeparateMahurFromCargah() {
+        val cargah = Makam(
+            id = "cargah", ad = "Çargâh", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.9, 0.45, 0.6, 0.65),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(18, 31), varsayilanKararPerde = 0
+        )
+        val mahur = Makam(
+            id = "mahur", ad = "Mahur", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.72, 0.45, 0.62, 0.92),
+            guclu = 53, seyir = "inici", ayirtedici = listOf(18, 53), varsayilanKararPerde = 0
+        )
+
+        val classifier = MakamClassifier()
+        // Open high around Gerdâniye (53) and descend to Rast (0)
+        val phrase = listOf(53, 53, 53, 49, 49, 40, 40, 31, 22, 18, 9, 0, 0, 0)
+        var t = 0L
+        for (rep in 0..3) {
+            for (n in phrase) {
+                classifier.addObservation(
+                    timestampMs = t,
+                    freqHz = KomaSystem.komaToFreq(n.toDouble()),
+                    confidence = 0.92,
+                    continuousKoma = n.toDouble(),
+                    deviationKoma = 0.0
+                )
+                t += 150L
+            }
+        }
+        val top = classifier.classify(listOf(cargah, mahur), emptyMap())
+        assertTrue(top.isNotEmpty())
+        assertEquals("mahur", top.first().makam.id)
+    }
+
+    @Test
+    fun perKomaBiasAndSuggestedWeightsWork() {
+        val classifier = MakamClassifier()
+        // Sing Segâh (17) consistently +0.4 koma sharp
+        var t = 0L
+        for (i in 0 until 20) {
+            classifier.addObservation(
+                timestampMs = t,
+                freqHz = KomaSystem.komaToFreq(17.4),
+                confidence = 0.9,
+                continuousKoma = 17.4,
+                deviationKoma = 0.4
+            )
+            t += 50L
+        }
+        val biasMap = classifier.getMeasuredPerKomaBias()
+        assertTrue("Expected positive Segâh bias, got ${biasMap[17]}", biasMap[17] > 0.30)
+
+        val tplHist = DoubleArray(106)
+        tplHist[0] = 1.0
+        tplHist[16] = 0.9
+        tplHist[44] = 0.8
+        val tpl = com.example.data.PersonalTemplate("ussak", tplHist, 3, 200.0, 0L, 0.0)
+        val ussak = Makam(
+            id = "ussak", ad = "Uşşak", dizi = listOf(0, 8, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.5, 0.4, 0.5, 0.5, 0.4, 0.3, 0.5),
+            guclu = 22, seyir = "cikici", ayirtedici = listOf(8, 22), dogrulanmali = true
+        )
+        val refined = MakamClassifier.suggestRefinedWeights(ussak, tpl)
+        assertEquals(ussak.dizi.size, refined.size)
+        assertEquals(1.0, refined[0], 0.001)
+        assertTrue("Expected Segâh weight raised by personal template", refined[1] > 0.65)
+    }
 }

@@ -99,6 +99,11 @@ data class ModulationRecord(
     val isReturn: Boolean
 )
 
+enum class PitchEngineMode(val label: String, val desc: String) {
+    PYIN_FAST("pYIN (Hızlı · Vokal)", "İnsan sesi için düşük gecikmeli klasik pYIN"),
+    HARMONIC_INSTRUMENT("Harmonik pYIN (Çalgı)", "Ud, kanun, ney için doğuşkan ve oktav korumalı mod")
+}
+
 data class AppSettings(
     val referenceA4Hz: Double = 440.0,
     val ahenk: KomaSystem.Ahenk = KomaSystem.Ahenk.BOLAHENK,
@@ -106,8 +111,11 @@ data class AppSettings(
     val shortWindowSec: Double = 4.0,
     val longWindowSec: Double = 24.0,
     val voiceRange: KomaSystem.VoiceRange = KomaSystem.VoiceRange.ALL,
+    val pitchEngineMode: PitchEngineMode = PitchEngineMode.PYIN_FAST,
+    val vibratoSmoothing: Boolean = true,
     val saveRawAudio: Boolean = false,
     val calibrationBiasKoma: Double = 0.0,
+    val perKomaBias: DoubleArray = DoubleArray(KomaSystem.KOMAS_PER_OCTAVE),
     val calibratedMinHz: Double = 0.0,
     val calibratedMaxHz: Double = 0.0,
     val isCalibrated: Boolean = false

@@ -30,17 +30,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,7 +67,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.audio.FilePlayerState
 import com.example.data.FeedEntry
+import com.example.data.Makam
 import com.example.data.ModulationPhase
 import com.example.data.PersonalTemplate
 import com.example.data.formatDurationMmSs
@@ -83,11 +95,19 @@ import com.example.ui.theme.OnBrassGold
 @Composable
 fun ListenScreen(
     state: LiveUiState,
+    filePlayerState: FilePlayerState,
+    makams: List<Makam>,
     personalTemplates: Map<String, PersonalTemplate>,
     hasMicPermission: Boolean,
+    engineLabel: String,
     onToggleMic: () -> Unit,
     onPickFile: () -> Unit,
     onRequestMicPermission: () -> Unit,
+    onToggleDrone: (Makam?) -> Unit,
+    onPlaySampleSeyir: (Makam) -> Unit,
+    onToggleFilePlay: () -> Unit,
+    onSeekFile: (Long) -> Unit,
+    onCloseFilePlayer: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val isListening = state.mode == AnalysisMode.LIVE_MIC
@@ -95,6 +115,10 @@ fun ListenScreen(
     val isActive = isListening || isAnalyzingFile
     val activeMakam = state.modulation.activeMakam
     val activeTemplate = activeMakam?.let { personalTemplates[it.id] }
+    val demoMakam = activeMakam ?: makams.find { it.id == "rast" } ?: makams.firstOrNull()
+    val playbackFrac = if (filePlayerState.uri != null && filePlayerState.durationMs > 0L) {
+        (filePlayerState.positionMs.toFloat() / filePlayerState.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else null
 
     Box(modifier = modifier.fillMaxSize()) {
         LazyColumn(
@@ -127,10 +151,32 @@ fun ListenScreen(
                         shape = RoundedCornerShape(99.dp)
                     ) {
                         Text(
-                            text = "pYIN · Lokal",
+                            text = engineLabel,
                             style = MaterialTheme.typography.labelSmall,
                             color = IznikTurquoise,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // 1B. Ambient noise / clipping warning
+            if (state.isNoisyEnvironment && isListening) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(AnatolianRoseContainer, RoundedCornerShape(14.dp))
+                            .border(1.dp, AnatolianRose.copy(alpha = 0.5f), RoundedCornerShape(14.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = AnatolianRose, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Ortam gürültülü veya ses çok yüksek. Daha net analiz için mikrofonu biraz uzaklaştırın.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface
                         )
                     }
                 }
@@ -148,6 +194,56 @@ fun ListenScreen(
                         color = IznikTurquoise,
                         trackColor = ObsidianSurfaceHigh
                     )
+                }
+            }
+
+            // 2B. Synchronized audio file mini-player
+            if (filePlayerState.uri != null && !isListening) {
+                item {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ObsidianSurface, RoundedCornerShape(16.dp))
+                            .border(1.dp, IznikTurquoise.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(onClick = onToggleFilePlay) {
+                                Icon(
+                                    imageVector = if (filePlayerState.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = "Oynat veya duraklat",
+                                    tint = IznikTurquoise
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = filePlayerState.displayName ?: "Ses dosyası",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${formatDurationMmSs(filePlayerState.positionMs)} / ${formatDurationMmSs(filePlayerState.durationMs)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedStoneText
+                                )
+                            }
+                            IconButton(onClick = onCloseFilePlayer) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Oynatıcıyı kapat", tint = DimSlateText)
+                            }
+                        }
+                        if (filePlayerState.durationMs > 0L) {
+                            Slider(
+                                value = filePlayerState.positionMs.toFloat(),
+                                onValueChange = { onSeekFile(it.toLong()) },
+                                valueRange = 0f..filePlayerState.durationMs.toFloat(),
+                                colors = SliderDefaults.colors(thumbColor = IznikTurquoise, activeTrackColor = IznikTurquoise)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -350,6 +446,68 @@ fun ListenScreen(
                 }
             }
 
+            // 3B. Dem (Drone) & Sample Seyir practice bar
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = state.isDroneActive,
+                        onClick = { onToggleDrone(demoMakam) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (state.isDroneActive) Icons.Rounded.Stop else Icons.Rounded.VolumeUp,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = if (state.isDroneActive) "Dem: ${state.droneMakamName ?: ""}" else "Karar Dem Sesi",
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = BrassGoldContainer,
+                            selectedLabelColor = BrassGold,
+                            selectedLeadingIconColor = BrassGold
+                        ),
+                        modifier = Modifier.weight(1f).testTag("drone_toggle_chip")
+                    )
+
+                    if (demoMakam != null) {
+                        FilterChip(
+                            selected = state.isPlayingSeyir,
+                            onClick = { onPlaySampleSeyir(demoMakam) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (state.isPlayingSeyir) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = if (state.isPlayingSeyir) "Durdur" else "${demoMakam.ad} Örnek Seyir",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = IznikContainer,
+                                selectedLabelColor = IznikTurquoise,
+                                selectedLeadingIconColor = IznikTurquoise
+                            ),
+                            modifier = Modifier.weight(1f).testTag("sample_seyir_chip")
+                        )
+                    }
+                }
+            }
+
             // 4. Precision Koma Tuner Gauge
             item {
                 TunerGauge(
@@ -359,9 +517,15 @@ fun ListenScreen(
                 )
             }
 
-            // 5. Scrolling Piano-Roll Timeline
+            // 5. Scrolling Piano-Roll Timeline with active makam guide lines & playback cursor
             item {
-                PitchTimelineCanvas(points = state.timeline, heightDp = 178)
+                PitchTimelineCanvas(
+                    points = state.timeline,
+                    activeMakam = activeMakam,
+                    activeTonicKoma = state.modulation.activeTonicKoma,
+                    playbackCursorFraction = playbackFrac,
+                    heightDp = 188
+                )
             }
 
             // 6. Live Event Stream ("Şu an: Uşşak seyri", "Geçki: Uşşak → Hüseynî (00:42)")

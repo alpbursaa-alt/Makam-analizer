@@ -40,6 +40,7 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,10 +49,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.PitchEngineMode
 import com.example.ui.AnalysisMode
 import com.example.ui.MakamViewModel
 import com.example.ui.components.PostPerformanceFeedbackDialog
@@ -95,8 +98,10 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
     val context = LocalContext.current
+    val view = LocalView.current
     var currentTab by remember { mutableStateOf(AppTab.LISTEN) }
     val liveState by vm.liveState.collectAsStateWithLifecycle()
+    val filePlayerState by vm.filePlayerState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val makams by vm.makams.collectAsStateWithLifecycle()
     val personalTemplates by vm.personalTemplates.collectAsStateWithLifecycle()
@@ -104,6 +109,13 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val pendingFeedback by vm.pendingFeedback.collectAsStateWithLifecycle()
     val lastSummary by vm.lastSummary.collectAsStateWithLifecycle()
+
+    // Keep screen awake during live performance, teaching, calibration, or drone playback
+    val shouldKeepAwake = liveState.mode != AnalysisMode.IDLE || liveState.isDroneActive || filePlayerState.isPlaying
+    DisposableEffect(shouldKeepAwake) {
+        view.keepScreenOn = shouldKeepAwake
+        onDispose { view.keepScreenOn = false }
+    }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var showPermissionRationale by remember { mutableStateOf(false) }
@@ -126,7 +138,6 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         }
     }
 
-    // Zero-permission SAF Audio File Picker (mp3, wav, m4a, etc.)
     val audioFileLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -143,7 +154,6 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         }
     }
 
-    // Zero-permission SAF JSON export launchers
     var pendingExportJson by remember { mutableStateOf("") }
     val exportJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -171,12 +181,10 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         }
     }
 
-    // Return to primary Listen tab on system back press from secondary tabs
     if (currentTab != AppTab.LISTEN) {
         BackHandler { currentTab = AppTab.LISTEN }
     }
 
-    // Show toast/undo snackbars
     LaunchedEffect(liveState.statusToast) {
         val msg = liveState.statusToast ?: return@LaunchedEffect
         val hasUndo = liveState.pendingUndoEvent != null
@@ -190,6 +198,12 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         } else {
             vm.clearToast()
         }
+    }
+
+    val engineBadge = if (settings.pitchEngineMode == PitchEngineMode.HARMONIC_INSTRUMENT) {
+        "Harmonik · Lokal"
+    } else {
+        "pYIN · Lokal"
     }
 
     Scaffold(
@@ -239,8 +253,11 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
             when (currentTab) {
                 AppTab.LISTEN -> ListenScreen(
                     state = liveState,
+                    filePlayerState = filePlayerState,
+                    makams = makams,
                     personalTemplates = personalTemplates,
                     hasMicPermission = hasMicPermission,
+                    engineLabel = engineBadge,
                     onToggleMic = {
                         if (liveState.mode == AnalysisMode.LIVE_MIC || liveState.mode == AnalysisMode.FILE_ANALYSIS) {
                             vm.stopCurrentSession(openFeedback = true)
@@ -248,12 +265,13 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                             vm.startLiveMic()
                         }
                     },
-                    onPickFile = {
-                        audioFileLauncher.launch(arrayOf("audio/*"))
-                    },
-                    onRequestMicPermission = {
-                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    }
+                    onPickFile = { audioFileLauncher.launch(arrayOf("audio/*")) },
+                    onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onToggleDrone = { m -> vm.toggleDrone(m) },
+                    onPlaySampleSeyir = { m -> vm.playSampleSeyir(m) },
+                    onToggleFilePlay = { vm.toggleFilePlayPause() },
+                    onSeekFile = { ms -> vm.seekFileTo(ms) },
+                    onCloseFilePlayer = { vm.closeFilePlayer() }
                 )
 
                 AppTab.TEACH -> TeachScreen(
@@ -262,9 +280,7 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     makams = makams,
                     personalTemplates = personalTemplates,
                     hasMicPermission = hasMicPermission,
-                    onRequestMicPermission = {
-                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                    },
+                    onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onStartTeach = { m, goal -> vm.startTeachMode(m, goal) },
                     onFinishTeach = { vm.finishTeachModeAndSave() },
                     onStartCalibration = { vm.startCalibration20s() },
@@ -279,6 +295,8 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     onSaveMakam = { vm.saveMakam(it) },
                     onDeleteCustomMakam = { vm.deleteCustomMakam(it) },
                     onCreateCustomMakam = { name -> vm.createNewCustomMakam(name) {} },
+                    onPlaySampleSeyir = { m -> vm.playSampleSeyir(m) },
+                    onApplySuggestedWeights = { m -> vm.applySuggestedWeightsForMakam(m) },
                     onExportJson = {
                         pendingExportJson = vm.exportMakamsJson()
                         exportJsonLauncher.launch("makamlar.json")
@@ -311,20 +329,16 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         }
     }
 
-    // Error dialog
     liveState.errorMessage?.let { err ->
         AlertDialog(
             onDismissRequest = { vm.clearError() },
             containerColor = ObsidianSurfaceHigh,
             title = { Text("Ses Analiz Hatası") },
             text = { Text(err) },
-            confirmButton = {
-                Button(onClick = { vm.clearError() }) { Text("Tamam") }
-            }
+            confirmButton = { Button(onClick = { vm.clearError() }) { Text("Tamam") } }
         )
     }
 
-    // Permission rationale dialog
     if (showPermissionRationale) {
         AlertDialog(
             onDismissRequest = { showPermissionRationale = false },
@@ -343,7 +357,6 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         )
     }
 
-    // Post-performance Feedback Dialog (5B)
     pendingFeedback?.let { fb ->
         PostPerformanceFeedbackDialog(
             feedback = fb,
@@ -354,7 +367,6 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
         )
     }
 
-    // Session Summary Dialog
     lastSummary?.let { summary ->
         SessionSummaryDialog(
             summary = summary,

@@ -1,6 +1,8 @@
 package com.example.dsp
 
+import com.example.data.PitchEngineMode
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.ln
 import kotlin.math.sqrt
@@ -10,14 +12,18 @@ data class PitchFrame(
     val freqHz: Double,
     val confidence: Double,
     val rmsDb: Double,
-    val isVoiced: Boolean
+    val isVoiced: Boolean,
+    val isNoisy: Boolean = false
 )
 
 /**
- * Local pYIN-inspired YIN pitch tracker running off the UI thread.
- * Uses cumulative mean normalized difference (CMND), multi-threshold dip scoring,
- * parabolic interpolation for sub-sample frequency precision, RMS silence gate,
- * and a 5-frame median filter for octave-error suppression.
+ * Local pYIN / Harmonic-pYIN pitch tracker running completely off the UI thread.
+ * Supports:
+ * - Fast pYIN mode for vocals
+ * - Harmonic-verified mode for plucked/bowed Turkish instruments (oud, kanun, tanbur, ney)
+ * - Optional vibrato / ornamentation EMA low-pass smoother in log-frequency space
+ * - Noise floor / clipping detection
+ * - 5-frame median filter for octave-error suppression
  */
 class PitchTracker(
     private val sampleRate: Int = TARGET_SAMPLE_RATE
@@ -28,6 +34,7 @@ class PitchTracker(
         const val HOP_SIZE = 220    // ~10.0 ms hop interval
         private const val MEDIAN_WINDOW = 5
         private const val SILENCE_RMS_DB = -46.0
+        private const val NOISY_ZCR_THRESHOLD = 0.30
         private val PYIN_THRESHOLDS = doubleArrayOf(0.08, 0.12, 0.16, 0.20, 0.25)
     }
 
@@ -35,47 +42,51 @@ class PitchTracker(
     private val cmndBuffer = DoubleArray(FRAME_SIZE / 2)
     private val recentFreqs = ArrayDeque<Double>(MEDIAN_WINDOW + 1)
     private var lastValidFreq: Double = 0.0
+    private var smoothedLogFreq: Double = Double.NaN
 
     fun reset() {
         recentFreqs.clear()
         lastValidFreq = 0.0
+        smoothedLogFreq = Double.NaN
     }
 
-    /**
-     * Analyzes a single mono PCM frame (length >= FRAME_SIZE, normalized -1f..1f).
-     */
     fun processFrame(
         pcm: FloatArray,
         offset: Int,
         timestampMs: Long,
         confidenceThreshold: Double = 0.70,
-        voiceRange: KomaSystem.VoiceRange = KomaSystem.VoiceRange.ALL
+        voiceRange: KomaSystem.VoiceRange = KomaSystem.VoiceRange.ALL,
+        engineMode: PitchEngineMode = PitchEngineMode.PYIN_FAST,
+        vibratoSmoothing: Boolean = true
     ): PitchFrame {
-        // 1. RMS energy & breath/silence gate
+        // 1. RMS energy, clipping & breath/noise gate
         var sumSq = 0.0
         var zeroCrossings = 0
+        var peakAbs = 0f
         var prevSample = pcm[offset]
         for (i in 0 until FRAME_SIZE) {
-            val s = pcm[offset + i].toDouble()
-            sumSq += s * s
-            if ((pcm[offset + i] >= 0f && prevSample < 0f) || (pcm[offset + i] < 0f && prevSample >= 0f)) {
+            val s = pcm[offset + i]
+            val a = abs(s)
+            if (a > peakAbs) peakAbs = a
+            sumSq += s.toDouble() * s.toDouble()
+            if ((s >= 0f && prevSample < 0f) || (s < 0f && prevSample >= 0f)) {
                 zeroCrossings++
             }
-            prevSample = pcm[offset + i]
+            prevSample = s
         }
         val rms = sqrt(sumSq / FRAME_SIZE)
         val rmsDb = if (rms > 1e-9) 20.0 * log10(rms) else -96.0
         val zcr = zeroCrossings.toDouble() / FRAME_SIZE
+        val isNoisy = (zcr > NOISY_ZCR_THRESHOLD && rmsDb > -38.0) || peakAbs > 0.985f
 
-        // Reject silent or unvoiced breathy/fricative frames (high ZCR + low energy)
         if (rmsDb < SILENCE_RMS_DB || zcr > 0.38) {
-            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false)
+            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false, isNoisy = isNoisy)
         }
 
         val minTau = (sampleRate / voiceRange.maxHz).toInt().coerceAtLeast(16)
         val maxTau = (sampleRate / voiceRange.minHz).toInt().coerceAtMost(FRAME_SIZE / 2 - 2)
         if (minTau >= maxTau) {
-            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false)
+            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false, isNoisy = isNoisy)
         }
 
         // 2. Difference function d(tau)
@@ -98,7 +109,7 @@ class PitchTracker(
             cmndBuffer[tau] = if (runningSum > 1e-12) diffBuffer[tau] * tau / runningSum else 1.0
         }
 
-        // 4. Multi-threshold pYIN candidate collection
+        // 4. Multi-threshold pYIN dip selection
         var bestTau = -1
         var bestCmnd = 1.0
         var voteCount = 0
@@ -125,7 +136,6 @@ class PitchTracker(
             }
         }
 
-        // Fallback to global minimum if no threshold crossed
         if (bestTau == -1) {
             var minVal = Double.MAX_VALUE
             var minIdx = -1
@@ -139,11 +149,24 @@ class PitchTracker(
             bestCmnd = minVal
         }
 
-        if (bestTau <= minTau || bestTau >= maxTau) {
-            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false)
+        // Harmonic/Subharmonic verification for plucked/bowed Turkish instruments
+        if (engineMode == PitchEngineMode.HARMONIC_INSTRUMENT && bestTau in (minTau + 1) until maxTau) {
+            val doubleTau = bestTau * 2
+            val tripleTau = bestTau * 3
+            if (doubleTau < maxTau && cmndBuffer[doubleTau] <= cmndBuffer[bestTau] * 1.35 + 0.03) {
+                bestTau = doubleTau
+                bestCmnd = minOf(bestCmnd, cmndBuffer[doubleTau])
+            } else if (tripleTau < maxTau && cmndBuffer[tripleTau] < 0.14 && cmndBuffer[tripleTau] < cmndBuffer[bestTau] * 1.15) {
+                bestTau = tripleTau
+                bestCmnd = minOf(bestCmnd, cmndBuffer[tripleTau])
+            }
         }
 
-        // 5. Parabolic interpolation for sub-sample precision
+        if (bestTau <= minTau || bestTau >= maxTau) {
+            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false, isNoisy = isNoisy)
+        }
+
+        // 5. Parabolic interpolation
         val s0 = cmndBuffer[bestTau - 1]
         val s1 = cmndBuffer[bestTau]
         val s2 = cmndBuffer[bestTau + 1]
@@ -160,16 +183,16 @@ class PitchTracker(
         val confidence = (baseConfidence * 0.90 + pYinBoost).coerceIn(0.0, 1.0)
 
         if (confidence < confidenceThreshold || rawFreq < voiceRange.minHz || rawFreq > voiceRange.maxHz) {
-            return PitchFrame(timestampMs, rawFreq, confidence, rmsDb, isVoiced = false)
+            return PitchFrame(timestampMs, rawFreq, confidence, rmsDb, isVoiced = false, isNoisy = isNoisy)
         }
 
-        // 6. Octave jump suppression via median filter + continuity preference
+        // 6. Continuity + median filter octave jump suppression
         var correctedFreq = rawFreq
         if (lastValidFreq > 0.0) {
             val ratio = rawFreq / lastValidFreq
-            if (ratio in 1.92..2.08 && cmndBuffer[(bestTau * 2).coerceAtMost(maxTau)] < 0.35) {
+            if (ratio in 1.92..2.08 && (bestTau * 2) < maxTau && cmndBuffer[bestTau * 2] < 0.35) {
                 correctedFreq = rawFreq * 0.5
-            } else if (ratio in 0.48..0.52 && bestTau / 2 >= minTau && cmndBuffer[bestTau / 2] < 0.35) {
+            } else if (ratio in 0.48..0.52 && (bestTau / 2) >= minTau && cmndBuffer[bestTau / 2] < 0.35) {
                 correctedFreq = rawFreq * 2.0
             }
         }
@@ -178,22 +201,44 @@ class PitchTracker(
         if (recentFreqs.size > MEDIAN_WINDOW) {
             recentFreqs.removeFirst()
         }
-        val smoothedFreq = if (recentFreqs.size >= 3) {
+        val medianFreq = if (recentFreqs.size >= 3) {
             val sorted = recentFreqs.sorted()
             val med = sorted[sorted.size / 2]
-            // Snap back if candidate is within ~1 octave jump outlier
             if (abs(ln(correctedFreq / med) / ln(2.0)) > 0.85) med else correctedFreq
         } else {
             correctedFreq
         }
-        lastValidFreq = smoothedFreq
+
+        // 7. Optional vibrato / ornamentation smoothing in log-frequency space
+        val finalFreq = if (vibratoSmoothing) {
+            val logF = ln(medianFreq)
+            if (smoothedLogFreq.isNaN()) {
+                smoothedLogFreq = logF
+            } else {
+                val semitoneJump = abs(logF - smoothedLogFreq) * 12.0 / ln(2.0)
+                // Fast snap on real note changes (>1.1 semitone), smooth calm glide on vibrato (<1.1 semitone)
+                val alpha = when {
+                    semitoneJump > 1.1 -> 0.85
+                    engineMode == PitchEngineMode.HARMONIC_INSTRUMENT -> 0.28
+                    else -> 0.36
+                }
+                smoothedLogFreq += alpha * (logF - smoothedLogFreq)
+            }
+            exp(smoothedLogFreq)
+        } else {
+            smoothedLogFreq = ln(medianFreq)
+            medianFreq
+        }
+
+        lastValidFreq = finalFreq
 
         return PitchFrame(
             timestampMs = timestampMs,
-            freqHz = smoothedFreq,
+            freqHz = finalFreq,
             confidence = confidence,
             rmsDb = rmsDb,
-            isVoiced = true
+            isVoiced = true,
+            isNoisy = isNoisy
         )
     }
 }

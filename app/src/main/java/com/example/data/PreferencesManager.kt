@@ -22,6 +22,15 @@ class PreferencesManager(context: Context) {
         val rangeName = prefs.getString("voiceRange", KomaSystem.VoiceRange.ALL.name)
         val range = KomaSystem.VoiceRange.entries.find { it.name == rangeName } ?: KomaSystem.VoiceRange.ALL
 
+        val engineName = prefs.getString("pitchEngineMode", PitchEngineMode.PYIN_FAST.name)
+        val engineMode = PitchEngineMode.entries.find { it.name == engineName } ?: PitchEngineMode.PYIN_FAST
+        val perKomaJson = prefs.getString("perKomaBiasJson", null)
+        val perKomaBias = if (perKomaJson != null) {
+            JsonCodec.jsonToDoubleArray(perKomaJson, KomaSystem.KOMAS_PER_OCTAVE)
+        } else {
+            DoubleArray(KomaSystem.KOMAS_PER_OCTAVE)
+        }
+
         return AppSettings(
             referenceA4Hz = prefs.getFloat("referenceA4Hz", 440.0f).toDouble(),
             ahenk = ahenk,
@@ -29,8 +38,11 @@ class PreferencesManager(context: Context) {
             shortWindowSec = prefs.getFloat("shortWindowSec", 4.0f).toDouble(),
             longWindowSec = prefs.getFloat("longWindowSec", 24.0f).toDouble(),
             voiceRange = range,
+            pitchEngineMode = engineMode,
+            vibratoSmoothing = prefs.getBoolean("vibratoSmoothing", true),
             saveRawAudio = prefs.getBoolean("saveRawAudio", false),
             calibrationBiasKoma = prefs.getFloat("calibrationBiasKoma", 0.0f).toDouble(),
+            perKomaBias = perKomaBias,
             calibratedMinHz = prefs.getFloat("calibratedMinHz", 0.0f).toDouble(),
             calibratedMaxHz = prefs.getFloat("calibratedMaxHz", 0.0f).toDouble(),
             isCalibrated = prefs.getBoolean("isCalibrated", false)
@@ -47,8 +59,11 @@ class PreferencesManager(context: Context) {
             putFloat("shortWindowSec", next.shortWindowSec.toFloat())
             putFloat("longWindowSec", next.longWindowSec.toFloat())
             putString("voiceRange", next.voiceRange.name)
+            putString("pitchEngineMode", next.pitchEngineMode.name)
+            putBoolean("vibratoSmoothing", next.vibratoSmoothing)
             putBoolean("saveRawAudio", next.saveRawAudio)
             putFloat("calibrationBiasKoma", next.calibrationBiasKoma.toFloat())
+            putString("perKomaBiasJson", JsonCodec.doubleArrayToJson(next.perKomaBias))
             putFloat("calibratedMinHz", next.calibratedMinHz.toFloat())
             putFloat("calibratedMaxHz", next.calibratedMaxHz.toFloat())
             putBoolean("isCalibrated", next.isCalibrated)
@@ -60,6 +75,7 @@ class PreferencesManager(context: Context) {
         update {
             it.copy(
                 calibrationBiasKoma = 0.0,
+                perKomaBias = DoubleArray(KomaSystem.KOMAS_PER_OCTAVE),
                 calibratedMinHz = 0.0,
                 calibratedMaxHz = 0.0,
                 isCalibrated = false

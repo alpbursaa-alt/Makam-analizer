@@ -23,10 +23,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileUpload
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -83,6 +85,8 @@ fun MakamDbScreen(
     onSaveMakam: (Makam) -> Unit,
     onDeleteCustomMakam: (String) -> Unit,
     onCreateCustomMakam: (String) -> Unit,
+    onPlaySampleSeyir: (Makam) -> Unit,
+    onApplySuggestedWeights: (Makam) -> Unit,
     onExportJson: () -> Unit,
     onImportJson: () -> Unit,
     modifier: Modifier = Modifier
@@ -224,12 +228,43 @@ fun MakamDbScreen(
                             Text("Kişisel", style = MaterialTheme.typography.labelSmall, color = IznikTurquoise)
                         }
                     }
+                    IconButton(
+                        onClick = { onPlaySampleSeyir(m) },
+                        modifier = Modifier.testTag("play_seyir_${m.id}")
+                    ) {
+                        Icon(
+                            Icons.Rounded.PlayArrow,
+                            contentDescription = "${m.ad} örnek seyir çal",
+                            tint = IznikTurquoise,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(onClick = { editingMakam = m }) {
                         Icon(
                             Icons.Rounded.Edit,
                             contentDescription = stringResource(R.string.cd_edit_makam),
                             tint = MutedStoneText,
                             modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Suggest updating theoretical weights once 2+ min personal data is collected
+                if (m.dogrulanmali && tpl != null && tpl.totalDurationSec >= 120.0) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(BrassGoldContainer, RoundedCornerShape(12.dp))
+                            .clickable { onApplySuggestedWeights(m) }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, tint = BrassGold, modifier = Modifier.size(15.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Kişisel şablonunla teorik ağırlıkları güncelle →",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = BrassGold
                         )
                     }
                 }
