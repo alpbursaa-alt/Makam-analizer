@@ -7,14 +7,19 @@ import kotlin.math.abs
  * Streaming sustain-focused gate ("Asma Kalış Kapısı") used by Live Listen and the
  * isolated dynamic engine inside Batch Analysis.
  *
- * Filters humming/ezan artifacts in three stages:
- * 1. Rejects low-confidence/noisy frames below (userThreshold + mode.confidenceFloorBoost).
- * 2. Merges vibrato & micro-intonation drift within ±mode.mergeKomaTolerance into one
- *    stable running centroid (tolerating 1-2 frame overshoot blips).
+ * Filters humming/ezan artifacts in three stages without altering microphone RMS/ZCR gates:
+ * 1. Rejects low-confidence frames below (userThreshold + mode.confidenceFloorBoost).
+ * 2. Merges wide vibrato & intonation drift within ±mode.mergeKomaTolerance into a
+ *    drift-guarded anchor centroid (±0.8 koma clamp around seed) with time-based
+ *    overshoot hysteresis (mode.overshootGraceMs) so vibrato crests never split one note.
  * 3. Holds back short nağme/passing pitches (< mode.minHoldMs) so classification focuses
- *    on sustained resting anchor tones ("asma kalış").
+ *    strictly on sustained resting anchor tones ("asma kalış").
  */
 class SustainGate {
+
+    companion object {
+        private const val MAX_ANCHOR_DRIFT_KOMA = 0.8
+    }
 
     data class GateOutput(
         val acceptedForHistogram: Boolean,
@@ -25,21 +30,23 @@ class SustainGate {
         val dwellMs: Long
     )
 
+    private var seedAnchorKoma: Double = Double.NaN
     private var anchorKoma: Double = Double.NaN
     private var weightedKomaSum: Double = 0.0
     private var weightSum: Double = 0.0
     private var dwellMs: Long = 0L
     private var lastTsMs: Long = -1L
-    private var overshootFrames: Int = 0
+    private var overshootStartMs: Long = -1L
     private var flushedLockBoost: Boolean = false
 
     fun reset() {
+        seedAnchorKoma = Double.NaN
         anchorKoma = Double.NaN
         weightedKomaSum = 0.0
         weightSum = 0.0
         dwellMs = 0L
         lastTsMs = -1L
-        overshootFrames = 0
+        overshootStartMs = -1L
         flushedLockBoost = false
     }
 
@@ -74,18 +81,31 @@ class SustainGate {
             startNewAnchor(continuousKoma, confidence, stepMs)
         } else {
             val diff = abs(continuousKoma - anchorKoma)
-            if (diff <= mode.mergeKomaTolerance) {
-                // Inside vibrato/intonation envelope: pull into running weighted centroid
-                overshootFrames = 0
+            val effectiveStayTol = if (overshootStartMs >= 0L) {
+                mode.mergeKomaTolerance * 0.55
+            } else {
+                mode.mergeKomaTolerance
+            }
+            if (diff <= effectiveStayTol) {
+                // Inside vibrato/intonation envelope: pull into drift-guarded weighted centroid
+                overshootStartMs = -1L
                 val w = confidence.coerceIn(0.5, 1.0)
                 weightedKomaSum += continuousKoma * w
                 weightSum += w
-                anchorKoma = weightedKomaSum / weightSum
+                val rawMean = weightedKomaSum / weightSum
+                anchorKoma = rawMean.coerceIn(
+                    seedAnchorKoma - MAX_ANCHOR_DRIFT_KOMA,
+                    seedAnchorKoma + MAX_ANCHOR_DRIFT_KOMA
+                )
                 dwellMs = (dwellMs + stepMs).coerceAtMost(10_000L)
-            } else {
-                // Outside envelope: tolerate up to 2 overshoot frames (brief vibrato crest / crack)
-                overshootFrames++
-                if (overshootFrames <= 2 && dwellMs >= 60L) {
+            } else if (dwellMs >= 60L) {
+                // Outside envelope: require sustained displacement for overshootGraceMs
+                // so human vibrato crests (40-120 ms) never split a held note.
+                if (overshootStartMs < 0L) {
+                    overshootStartMs = timestampMs
+                }
+                val overshootElapsedMs = (timestampMs - overshootStartMs).coerceAtLeast(0L)
+                if (overshootElapsedMs < mode.overshootGraceMs) {
                     return GateOutput(
                         acceptedForHistogram = false,
                         stabilizedKoma = anchorKoma,
@@ -95,6 +115,10 @@ class SustainGate {
                         dwellMs = dwellMs
                     )
                 }
+                // Genuine note change confirmed -> start new anchor credited with elapsed dwell
+                startNewAnchor(continuousKoma, confidence, overshootElapsedMs.coerceAtLeast(stepMs))
+            } else {
+                // Still in initial attack (< 60 ms): snap cleanly to the settling pitch
                 startNewAnchor(continuousKoma, confidence, stepMs)
             }
         }
@@ -126,13 +150,14 @@ class SustainGate {
         )
     }
 
-    private fun startNewAnchor(koma: Double, confidence: Double, stepMs: Long) {
+    private fun startNewAnchor(koma: Double, confidence: Double, initialDwellMs: Long) {
         val w = confidence.coerceIn(0.5, 1.0)
+        seedAnchorKoma = koma
         anchorKoma = koma
         weightedKomaSum = koma * w
         weightSum = w
-        dwellMs = stepMs
-        overshootFrames = 0
+        dwellMs = initialDwellMs
+        overshootStartMs = -1L
         flushedLockBoost = false
     }
 

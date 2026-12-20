@@ -740,4 +740,97 @@ class MakamEngineUnitTest {
         assertTrue("Expected at least 3 dominant anchors, got $anchorCount", anchorCount >= 3)
         assertTrue("Expected SIKI anchor cap <= 5, got $anchorCount", anchorCount <= 5)
     }
+
+    @Test
+    fun sustainGateHysteresisSurvivesLongVibratoCrestWithoutSplittingNote() {
+        val gate = com.example.dsp.SustainGate()
+        val mode = com.example.data.SustainFilterMode.SIKI // merge 3.6k, grace 240ms, hold 480ms
+        var t = 0L
+        var out = gate.process(t, 17.0, 0.92, 0.70, mode)
+        // Lock cleanly around Segâh (17.0) for 600 ms
+        repeat(30) {
+            t += 20L
+            out = gate.process(t, 17.0, 0.92, 0.70, mode)
+        }
+        assertTrue("Expected note to be locked", out.isLocked)
+        val anchorBefore = out.stabilizedKoma
+
+        // Inject a 120 ms wide vibrato crest (+4.2 komas outside tolerance, < 240 ms grace)
+        repeat(6) {
+            t += 20L
+            out = gate.process(t, 21.2, 0.92, 0.70, mode)
+        }
+        assertTrue("Vibrato crest < 240 ms must NOT break lock", out.isLocked)
+
+        // Return inside envelope -> anchor must stay centered near 17.0 without drift
+        repeat(5) {
+            t += 20L
+            out = gate.process(t, 17.4, 0.92, 0.70, mode)
+        }
+        assertTrue("Anchor must remain locked after returning from crest", out.isLocked)
+        assertTrue(
+            "Anchor drifted unexpectedly: before=$anchorBefore after=${out.stabilizedKoma}",
+            abs(out.stabilizedKoma - 17.0) < 0.85
+        )
+    }
+
+    @Test
+    fun batchAnalyzerCollapsesFourDriftingHeavyVibratoNotesIntoFourClusters() {
+        val hicaz = Makam(
+            id = "hicaz", ad = "Hicaz", dizi = listOf(0, 5, 17, 22, 31, 39, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.85, 0.9, 0.5, 0.5, 0.4, 0.55),
+            guclu = 22, seyir = "cikici-inici", ayirtedici = listOf(5, 17), varsayilanKararPerde = 9
+        )
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48), varsayilanKararPerde = 0
+        )
+
+        val frames = mutableListOf<com.example.dsp.PitchFrame>()
+        var t = 0L
+        // Slow, wide vibrato with 80-100 ms crests hitting ±3.0 komas
+        val wideVib = listOf(0.0, 1.5, 3.0, 3.0, 2.5, 1.0, -1.0, -2.8, -3.0, -3.0, -1.5, 0.0)
+        fun singNote(relKoma: Double, durationMs: Long) {
+            val steps = (durationMs / 20L).toInt().coerceAtLeast(1)
+            repeat(steps) { i ->
+                val hz = KomaSystem.komaToFreq(9.0 + relKoma + wideVib[i % wideVib.size])
+                frames.add(com.example.dsp.PitchFrame(t, hz, 0.92, -19.0, true))
+                t += 20L
+            }
+        }
+
+        // Only 4 real Hicaz notes sung across two passes, with ±1.5 koma repeat drift on the 2nd pass!
+        singNote(22.0, 1000)
+        singNote(17.0, 960)
+        singNote(5.0, 960)
+        singNote(0.0, 1100)
+        // Breath pause
+        repeat(20) {
+            frames.add(com.example.dsp.PitchFrame(t, 0.0, 0.0, -65.0, false))
+            t += 20L
+        }
+        // Second pass drifts slightly (+1.4 / -1.4 komas) on the SAME 4 notes
+        singNote(23.4, 900)
+        singNote(15.6, 900)
+        singNote(6.4, 880)
+        singNote(1.2, 1050)
+
+        val report = com.example.engine.BatchMakamAnalyzer.analyze(
+            frames = frames,
+            makams = listOf(hicaz, rast),
+            personalTemplates = emptyMap(),
+            dynamicTop = emptyList(),
+            baseConfidenceThreshold = 0.70,
+            sustainMode = com.example.data.SustainFilterMode.SIKI
+        )
+        assertTrue("Expected non-null report", report != null)
+        report!!
+        assertEquals("hicaz", report.batchTop.first().makam.id)
+        assertEquals(
+            "Expected 4 sung drifting vibrato notes to collapse into EXACTLY 4 clusters, got ${report.noteStats.map { it.komaClass }}",
+            4,
+            report.noteStats.size
+        )
+    }
 }

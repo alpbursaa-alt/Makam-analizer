@@ -311,15 +311,13 @@ class MakamClassifier {
         val rawEnergy = rawObserved.sum()
         if (rawEnergy < MIN_ENERGY_FOR_CLASSIFY || makams.isEmpty()) return emptyList()
 
-        // Prune low-energy vibrato/drift leakage bins on a working copy when sustain filtering is active
-        val observed = if (sustainMode.liveNoiseBinFloorRatio > 0.0) {
-            val peak = rawObserved.maxOrNull() ?: 0.0
-            val floor = peak * sustainMode.liveNoiseBinFloorRatio
-            val pruned = DoubleArray(BINS) { i -> if (rawObserved[i] >= floor) rawObserved[i] else 0.0 }
-            if (pruned.sum() >= MIN_ENERGY_FOR_CLASSIFY) pruned else rawObserved
-        } else {
-            rawObserved
-        }
+        // Prune low-energy vibrato/drift leakage and collapse neighboring wobble bins
+        // into their dominant local peak on a working copy (keeps 4-koma bakiyye separate).
+        val observed = collapseHistogramClusters(
+            rawObserved = rawObserved,
+            mergeKomas = sustainMode.clusterMergeKomas,
+            noiseFloorRatio = sustainMode.liveNoiseBinFloorRatio
+        )
         val energy = observed.sum()
         if (energy < MIN_ENERGY_FOR_CLASSIFY) return emptyList()
 
@@ -736,5 +734,58 @@ class MakamClassifier {
     private fun circularBinDist(a: Int, b: Int): Int {
         val d = abs(a - b)
         return minOf(d, BINS - d)
+    }
+
+    /**
+     * Suppresses low-energy wobble bins and greedily collapses weaker neighboring bins
+     * within ±mergeKomas into their closest dominant circular peak on a working copy.
+     * Falls back to rawObserved if aggressive pruning leaves too little energy.
+     */
+    private fun collapseHistogramClusters(
+        rawObserved: DoubleArray,
+        mergeKomas: Double,
+        noiseFloorRatio: Double
+    ): DoubleArray {
+        val peak = rawObserved.maxOrNull() ?: return rawObserved
+        if (peak <= 1e-9) return rawObserved
+
+        val floor = if (noiseFloorRatio > 0.0) peak * noiseFloorRatio else 0.0
+        val working = DoubleArray(BINS) { i ->
+            if (rawObserved[i] >= floor) rawObserved[i] else 0.0
+        }
+        val baseWorking = if (working.sum() >= MIN_ENERGY_FOR_CLASSIFY) working else rawObserved.copyOf()
+        val mergeBins = kotlin.math.round(mergeKomas * 2.0).toInt().coerceAtLeast(0)
+        if (mergeBins <= 0) return baseWorking
+
+        val rankedBins = baseWorking.indices
+            .filter { baseWorking[it] > 0.0 }
+            .sortedByDescending { baseWorking[it] }
+
+        val peakBins = mutableListOf<Int>()
+        val absorbed = BooleanArray(BINS)
+        val out = DoubleArray(BINS)
+
+        for (b in rankedBins) {
+            if (absorbed[b]) continue
+            var nearestPeak = -1
+            var bestDist = Int.MAX_VALUE
+            for (p in peakBins) {
+                val d = circularBinDist(b, p)
+                if (d <= mergeBins && d < bestDist) {
+                    bestDist = d
+                    nearestPeak = p
+                }
+            }
+            if (nearestPeak >= 0) {
+                out[nearestPeak] += baseWorking[b]
+                absorbed[b] = true
+            } else {
+                peakBins.add(b)
+                out[b] = baseWorking[b]
+                absorbed[b] = true
+            }
+        }
+
+        return if (out.sum() >= MIN_ENERGY_FOR_CLASSIFY) out else rawObserved
     }
 }

@@ -191,6 +191,8 @@ enum class SustainFilterMode(
     val shortDesc: String,
     val minHoldMs: Long,
     val mergeKomaTolerance: Double,
+    val overshootGraceMs: Long,
+    val clusterMergeKomas: Double,
     val confidenceFloorBoost: Double,
     val dominantShareCutoff: Double,
     val dominantTopNotesLimit: Int,
@@ -199,36 +201,42 @@ enum class SustainFilterMode(
 ) {
     HAFIF(
         label = "Hafif",
-        shortDesc = "140 ms+ · ±1.4 k",
-        minHoldMs = 140L,
-        mergeKomaTolerance = 1.35,
+        shortDesc = "150 ms+ · ±1.6 k",
+        minHoldMs = 150L,
+        mergeKomaTolerance = 1.6,
+        overshootGraceMs = 80L,
+        clusterMergeKomas = 1.8,
         confidenceFloorBoost = 0.00,
         dominantShareCutoff = 0.0,
-        dominantTopNotesLimit = 12,
-        shortNoteWeightScale = 0.35,
-        liveNoiseBinFloorRatio = 0.0
+        dominantTopNotesLimit = 10,
+        shortNoteWeightScale = 0.25,
+        liveNoiseBinFloorRatio = 0.03
     ),
     ORTA(
         label = "Orta",
-        shortDesc = "260 ms+ · ±1.9 k · İlk 7",
-        minHoldMs = 260L,
-        mergeKomaTolerance = 1.85,
+        shortDesc = "300 ms+ · ±2.6 k",
+        minHoldMs = 300L,
+        mergeKomaTolerance = 2.6,
+        overshootGraceMs = 150L,
+        clusterMergeKomas = 2.8,
         confidenceFloorBoost = 0.06,
-        dominantShareCutoff = 0.06,
+        dominantShareCutoff = 0.07,
         dominantTopNotesLimit = 7,
-        shortNoteWeightScale = 0.08,
-        liveNoiseBinFloorRatio = 0.04
+        shortNoteWeightScale = 0.02,
+        liveNoiseBinFloorRatio = 0.12
     ),
     SIKI(
         label = "Sıkı",
-        shortDesc = "420 ms+ · ±2.4 k · İlk 5",
-        minHoldMs = 420L,
-        mergeKomaTolerance = 2.35,
+        shortDesc = "480 ms+ · ±3.2 k",
+        minHoldMs = 480L,
+        mergeKomaTolerance = 3.2,
+        overshootGraceMs = 240L,
+        clusterMergeKomas = 3.4,
         confidenceFloorBoost = 0.12,
-        dominantShareCutoff = 0.09,
-        dominantTopNotesLimit = 5,
+        dominantShareCutoff = 0.10,
+        dominantTopNotesLimit = 6,
         shortNoteWeightScale = 0.0,
-        liveNoiseBinFloorRatio = 0.08
+        liveNoiseBinFloorRatio = 0.20
     )
 }
 

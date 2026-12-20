@@ -54,6 +54,7 @@ object BatchMakamAnalyzer {
     private class MutableRun(
         var startMs: Long,
         var endMs: Long,
+        var seedAnchorKoma: Double,
         var anchorKoma: Double,
         var weightedKomaSum: Double,
         var weightSum: Double,
@@ -61,22 +62,30 @@ object BatchMakamAnalyzer {
         var weightedAbsDevSum: Double,
         var confSum: Double,
         var frameCount: Int,
-        var overshootCount: Int = 0
+        var overshootStartMs: Long = -1L,
+        var pendingTargetKoma: Double = Double.NaN,
+        var lastInEnvelopeEndMs: Long = endMs
     ) {
         val durationMs: Long get() = (endMs - startMs).coerceAtLeast(10L)
 
         fun add(tsMs: Long, koma: Double, dev: Double, conf: Double, stepMs: Long) {
             val w = (stepMs.coerceIn(5L, 250L) / 10.0) * conf.coerceIn(0.4, 1.0)
-            endMs = tsMs + 10L
+            val newEnd = tsMs + stepMs.coerceIn(5L, 40L)
+            endMs = newEnd
+            lastInEnvelopeEndMs = newEnd
             weightedKomaSum += koma * w
             weightSum += w
             weightedDevSum += dev
             weightedAbsDevSum += abs(dev)
             confSum += conf
             frameCount++
-            overshootCount = 0
-            // Pull vibrato oscillations smoothly into the running weighted centroid
-            anchorKoma = weightedKomaSum / weightSum
+            overshootStartMs = -1L
+            pendingTargetKoma = Double.NaN
+            // Pull vibrato oscillations smoothly into a drift-guarded centroid (±0.8 koma)
+            anchorKoma = (weightedKomaSum / weightSum).coerceIn(
+                seedAnchorKoma - MAX_ANCHOR_DRIFT_KOMA,
+                seedAnchorKoma + MAX_ANCHOR_DRIFT_KOMA
+            )
         }
 
         fun toNoteRun(isPhraseEnd: Boolean) = NoteRun(
@@ -91,6 +100,16 @@ object BatchMakamAnalyzer {
             isPhraseEnd = isPhraseEnd
         )
     }
+
+    private class NoteCluster(
+        val centerKomaClass: Int,
+        var totalDurationMs: Long = 0L,
+        var occurrenceCount: Int = 0,
+        var signedDevSum: Double = 0.0,
+        var devFrames: Int = 0
+    )
+
+    private const val MAX_ANCHOR_DRIFT_KOMA = 0.8
 
     fun analyze(
         frames: List<PitchFrame>,
@@ -123,6 +142,7 @@ object BatchMakamAnalyzer {
         var totalSignedDevSum = 0.0
         var totalAbsDevSum = 0.0
         var devCount = 0L
+        var filteredTransientMs = 0L
 
         for (frame in frames) {
             if (!frame.isVoiced || frame.isNoisy || frame.freqHz <= 0.0 || frame.confidence < effectiveConf) {
@@ -157,12 +177,37 @@ object BatchMakamAnalyzer {
             }
 
             val run = currentRun
-            if (run != null && abs(compKoma - run.anchorKoma) <= mergeTol) {
+            val effectiveStayTol = if (run != null && run.overshootStartMs >= 0L) mergeTol * 0.55 else mergeTol
+            if (run != null && abs(compKoma - run.anchorKoma) <= effectiveStayTol) {
                 run.add(frame.timestampMs, compKoma, reading.deviationKoma, frame.confidence, stepMs)
-            } else if (run != null && run.overshootCount < 2 && run.durationMs >= 60L) {
-                // Bridge 1-2 frame vibrato crests/cracks so one trembling hold stays a single note
-                run.overshootCount++
-                run.endMs = frame.timestampMs + stepMs
+            } else if (run != null && run.durationMs >= 60L) {
+                // Time-based overshoot hysteresis so wide vocal vibrato crests (40-180 ms) stay one note,
+                // while unrelated transient blips between notes are accounted as filtered ornaments.
+                if (run.overshootStartMs < 0L || run.pendingTargetKoma.isNaN() || abs(compKoma - run.pendingTargetKoma) > (mergeTol * 1.4)) {
+                    if (run.overshootStartMs >= 0L) {
+                        filteredTransientMs += (frame.timestampMs - run.overshootStartMs).coerceAtLeast(0L)
+                    }
+                    run.overshootStartMs = frame.timestampMs
+                    run.pendingTargetKoma = compKoma
+                }
+                val overshootElapsedMs = (frame.timestampMs - run.overshootStartMs).coerceAtLeast(0L)
+                if (overshootElapsedMs >= sustainMode.overshootGraceMs) {
+                    run.endMs = run.lastInEnvelopeEndMs
+                    allRuns.add(run.toNoteRun(isPhraseEnd = false))
+                    val initW = (stepMs.coerceIn(5L, 250L) / 10.0) * frame.confidence.coerceIn(0.4, 1.0)
+                    currentRun = MutableRun(
+                        startMs = run.overshootStartMs,
+                        endMs = frame.timestampMs + stepMs.coerceIn(5L, 40L),
+                        seedAnchorKoma = compKoma,
+                        anchorKoma = compKoma,
+                        weightedKomaSum = compKoma * initW,
+                        weightSum = initW,
+                        weightedDevSum = reading.deviationKoma,
+                        weightedAbsDevSum = abs(reading.deviationKoma),
+                        confSum = frame.confidence,
+                        frameCount = 1
+                    )
+                }
             } else {
                 if (run != null) {
                     allRuns.add(run.toNoteRun(isPhraseEnd = false))
@@ -170,7 +215,8 @@ object BatchMakamAnalyzer {
                 val initW = (stepMs.coerceIn(5L, 250L) / 10.0) * frame.confidence.coerceIn(0.4, 1.0)
                 currentRun = MutableRun(
                     startMs = frame.timestampMs,
-                    endMs = frame.timestampMs + stepMs,
+                    endMs = frame.timestampMs + stepMs.coerceIn(5L, 40L),
+                    seedAnchorKoma = compKoma,
                     anchorKoma = compKoma,
                     weightedKomaSum = compKoma * initW,
                     weightSum = initW,
@@ -193,7 +239,8 @@ object BatchMakamAnalyzer {
         val stableRuns = if (longRuns.isNotEmpty()) longRuns else allRuns.sortedByDescending { it.durationMs }.take(3)
         val stableDurationMs = stableRuns.sumOf { it.durationMs }.coerceAtLeast(1L)
 
-        // 3. Aggregate per-koma duration across stable runs and select DOMINANT ANCHOR NOTES
+        // 3. Aggregate per-koma totals, then greedily cluster nearby drifting komas into
+        // single anchored note centers (prevents 4 sung notes from splitting into 10+ bins).
         val komaDurMap = LongArray(KomaSystem.KOMAS_PER_OCTAVE)
         val komaCountMap = IntArray(KomaSystem.KOMAS_PER_OCTAVE)
         val komaSignedDevSum = DoubleArray(KomaSystem.KOMAS_PER_OCTAVE)
@@ -207,35 +254,58 @@ object BatchMakamAnalyzer {
             komaDevFrames[komaClass] += run.frameCount
         }
 
-        val rankedClasses = komaDurMap.indices
+        val rawRankedKomas = komaDurMap.indices
             .filter { komaDurMap[it] > 0L }
             .sortedByDescending { komaDurMap[it] }
 
-        val minKeepCount = minOf(3, rankedClasses.size)
+        val clusters = mutableListOf<NoteCluster>()
+        val komaToClusterCenter = IntArray(KomaSystem.KOMAS_PER_OCTAVE) { it }
+        val mergeRadius = sustainMode.clusterMergeKomas
+
+        for (k in rawRankedKomas) {
+            var bestCluster: NoteCluster? = null
+            var bestDist = Double.MAX_VALUE
+            for (c in clusters) {
+                val d = circularKomaDist(k, c.centerKomaClass)
+                if (d <= mergeRadius && d < bestDist) {
+                    bestDist = d
+                    bestCluster = c
+                }
+            }
+            val target = bestCluster ?: NoteCluster(centerKomaClass = k).also { clusters.add(it) }
+            target.totalDurationMs += komaDurMap[k]
+            target.occurrenceCount += komaCountMap[k]
+            target.signedDevSum += komaSignedDevSum[k]
+            target.devFrames += komaDevFrames[k]
+            komaToClusterCenter[k] = target.centerKomaClass
+        }
+
+        val rankedClusters = clusters.sortedByDescending { it.totalDurationMs }
+        val minKeepCount = minOf(3, rankedClusters.size)
         val anchorClasses = buildSet {
-            for ((idx, k) in rankedClasses.withIndex()) {
-                val share = komaDurMap[k].toDouble() / stableDurationMs.toDouble()
+            for ((idx, c) in rankedClusters.withIndex()) {
+                val share = c.totalDurationMs.toDouble() / stableDurationMs.toDouble()
                 val passesThreshold = idx < sustainMode.dominantTopNotesLimit && share >= sustainMode.dominantShareCutoff
                 if (passesThreshold || idx < minKeepCount) {
-                    add(k)
+                    add(c.centerKomaClass)
                 }
             }
         }
 
         // Runs contributing to the final makam classification strictly belong to dominant anchors
         val anchorRuns = stableRuns.filter { run ->
-            val k = KomaSystem.wrapKomaInt(run.meanContinuousKoma.roundToInt())
-            anchorClasses.contains(k)
+            val rawK = KomaSystem.wrapKomaInt(run.meanContinuousKoma.roundToInt())
+            anchorClasses.contains(komaToClusterCenter[rawK])
         }.ifEmpty { stableRuns }
 
         val prunedWeakStableMs = stableRuns.filter { run ->
-            val k = KomaSystem.wrapKomaInt(run.meanContinuousKoma.roundToInt())
-            !anchorClasses.contains(k)
+            val rawK = KomaSystem.wrapKomaInt(run.meanContinuousKoma.roundToInt())
+            !anchorClasses.contains(komaToClusterCenter[rawK])
         }.sumOf { it.durationMs }
 
-        val filteredOrnamentMs = filteredShortMs + prunedWeakStableMs
+        val filteredOrnamentMs = filteredShortMs + prunedWeakStableMs + filteredTransientMs
 
-        // 4. Build duration-weighted full-pass histogram strictly from dominant anchor runs
+        // 4. Build duration-weighted full-pass histogram strictly from clustered dominant anchor runs
         val batchHist = DoubleArray(BINS)
         val cadenceHist = DoubleArray(BINS)
         val asmaKararHist = DoubleArray(BINS)
@@ -246,7 +316,9 @@ object BatchMakamAnalyzer {
         var maxUnwrapped = Double.NEGATIVE_INFINITY
 
         for (run in anchorRuns) {
-            val meanKoma = run.meanContinuousKoma
+            val rawK = KomaSystem.wrapKomaInt(run.meanContinuousKoma.roundToInt())
+            val clusteredClass = komaToClusterCenter[rawK]
+            val meanKoma = snapToNearestOctave(run.meanContinuousKoma, clusteredClass)
             val bin = KomaSystem.komaToBinIndex(meanKoma)
             val durSec = run.durationMs / 1000.0
             val sustainFactor = when {
@@ -285,9 +357,10 @@ object BatchMakamAnalyzer {
             if (meanKoma > maxUnwrapped) maxUnwrapped = meanKoma
         }
 
-        // Strongly reinforce the final sustained phrase-ending anchor note as durak/karar
+        // Strongly reinforce the final sustained phrase-ending anchor cluster as durak/karar
         val finalRun = anchorRuns.last()
-        val finalBin = KomaSystem.komaToBinIndex(finalRun.meanContinuousKoma)
+        val finalClusterClass = komaToClusterCenter[KomaSystem.wrapKomaInt(finalRun.meanContinuousKoma.roundToInt())]
+        val finalBin = (finalClusterClass * 2) % BINS
         cadenceHist[finalBin] += 4.8
         cadenceHist[(finalBin + 1) % BINS] += 1.8
         cadenceHist[(finalBin - 1 + BINS) % BINS] += 1.8
@@ -337,21 +410,21 @@ object BatchMakamAnalyzer {
             entryRegister = entryRegister
         )
 
-        // 7. Note statistics sorted by total hold duration, clearly tagged with isAnchor
-        val noteStats = rankedClasses
+        // 7. Note statistics reported per merged cluster sorted by total hold duration
+        val noteStats = rankedClusters
             .take(8)
-            .map { k ->
-                val share = ((komaDurMap[k].toDouble() / stableDurationMs.toDouble()) * 100.0)
+            .map { c ->
+                val share = ((c.totalDurationMs.toDouble() / stableDurationMs.toDouble()) * 100.0)
                     .roundToInt().coerceIn(1, 100)
-                val avgDev = if (komaDevFrames[k] > 0) komaSignedDevSum[k] / komaDevFrames[k] else 0.0
+                val avgDev = if (c.devFrames > 0) c.signedDevSum / c.devFrames else 0.0
                 BatchNoteStat(
-                    komaClass = k,
-                    perdeName = KomaSystem.getPerdeName(k),
-                    totalDurationMs = komaDurMap[k],
+                    komaClass = c.centerKomaClass,
+                    perdeName = KomaSystem.getPerdeName(c.centerKomaClass),
+                    totalDurationMs = c.totalDurationMs,
                     sharePercent = share,
-                    occurrenceCount = komaCountMap[k],
+                    occurrenceCount = c.occurrenceCount,
                     avgSignedDeviation = avgDev,
-                    isAnchor = anchorClasses.contains(k)
+                    isAnchor = anchorClasses.contains(c.centerKomaClass)
                 )
             }
 
@@ -404,6 +477,21 @@ object BatchMakamAnalyzer {
             sustainModeSummary = sustainMode.shortDesc,
             filteredOrnamentMs = filteredOrnamentMs
         )
+    }
+
+    private fun circularKomaDist(a: Int, b: Int): Double {
+        val d = abs(a - b) % KomaSystem.KOMAS_PER_OCTAVE
+        return minOf(d, KomaSystem.KOMAS_PER_OCTAVE - d).toDouble()
+    }
+
+    private fun snapToNearestOctave(continuousKoma: Double, targetClass: Int): Double {
+        val base = kotlin.math.floor(continuousKoma / KomaSystem.KOMAS_PER_OCTAVE) * KomaSystem.KOMAS_PER_OCTAVE
+        val candidates = doubleArrayOf(
+            base + targetClass - KomaSystem.KOMAS_PER_OCTAVE,
+            base + targetClass,
+            base + targetClass + KomaSystem.KOMAS_PER_OCTAVE
+        )
+        return candidates.minByOrNull { abs(it - continuousKoma) } ?: (base + targetClass)
     }
 
     private fun weightedMeanKoma(runs: List<NoteRun>): Double {
