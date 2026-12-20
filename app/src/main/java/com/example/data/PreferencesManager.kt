@@ -26,6 +26,8 @@ class PreferencesManager(context: Context) {
         val engineMode = PitchEngineMode.entries.find { it.name == engineName } ?: PitchEngineMode.PYIN_FAST
         val profileName = prefs.getString("analysisProfile", AnalysisProfile.DENGELI.name)
         val analysisProfile = AnalysisProfile.entries.find { it.name == profileName } ?: AnalysisProfile.DENGELI
+        val sustainName = prefs.getString("sustainFilterMode", SustainFilterMode.ORTA.name)
+        val sustainFilterMode = SustainFilterMode.entries.find { it.name == sustainName } ?: SustainFilterMode.ORTA
         val instName = prefs.getString("synthInstrument", InstrumentType.ARABESK_KEMAN.name)
         val instrument = InstrumentType.entries.find { it.name == instName } ?: InstrumentType.ARABESK_KEMAN
         val perKomaJson = prefs.getString("perKomaBiasJson", null)
@@ -44,6 +46,7 @@ class PreferencesManager(context: Context) {
             voiceRange = range,
             pitchEngineMode = engineMode,
             analysisProfile = analysisProfile,
+            sustainFilterMode = sustainFilterMode,
             vibratoSmoothing = prefs.getBoolean("vibratoSmoothing", true),
             saveRawAudio = prefs.getBoolean("saveRawAudio", false),
             calibrationBiasKoma = prefs.getFloat("calibrationBiasKoma", 0.0f).toDouble(),
@@ -73,6 +76,7 @@ class PreferencesManager(context: Context) {
             putString("voiceRange", next.voiceRange.name)
             putString("pitchEngineMode", next.pitchEngineMode.name)
             putString("analysisProfile", next.analysisProfile.name)
+            putString("sustainFilterMode", next.sustainFilterMode.name)
             putBoolean("vibratoSmoothing", next.vibratoSmoothing)
             putBoolean("saveRawAudio", next.saveRawAudio)
             putFloat("calibrationBiasKoma", next.calibrationBiasKoma.toFloat())

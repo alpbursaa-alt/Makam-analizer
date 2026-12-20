@@ -52,6 +52,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -88,6 +90,7 @@ import com.example.data.BatchPhase
 import com.example.data.BatchUiState
 import com.example.data.Makam
 import com.example.data.MakamCandidate
+import com.example.data.SustainFilterMode
 import com.example.data.formatDurationMmSs
 import com.example.ui.theme.AnatolianRose
 import com.example.ui.theme.AnatolianRoseContainer
@@ -112,6 +115,8 @@ fun BatchAnalysisScreen(
     state: BatchUiState,
     makams: List<Makam>,
     analysisProfile: AnalysisProfile,
+    sustainMode: SustainFilterMode,
+    onSelectSustainMode: (SustainFilterMode) -> Unit,
     hasMicPermission: Boolean,
     onRequestMicPermission: () -> Unit,
     onStartRecording: () -> Unit,
@@ -141,6 +146,8 @@ fun BatchAnalysisScreen(
             when (phase) {
                 BatchPhase.IDLE -> BatchIdleContent(
                     analysisProfile = analysisProfile,
+                    sustainMode = sustainMode,
+                    onSelectSustainMode = onSelectSustainMode,
                     hasMicPermission = hasMicPermission,
                     errorHint = state.errorHint,
                     onStart = {
@@ -175,6 +182,8 @@ fun BatchAnalysisScreen(
                     } else {
                         BatchIdleContent(
                             analysisProfile = analysisProfile,
+                            sustainMode = sustainMode,
+                            onSelectSustainMode = onSelectSustainMode,
                             hasMicPermission = hasMicPermission,
                             errorHint = null,
                             onStart = {
@@ -202,6 +211,8 @@ fun BatchAnalysisScreen(
 @Composable
 private fun BatchIdleContent(
     analysisProfile: AnalysisProfile,
+    sustainMode: SustainFilterMode,
+    onSelectSustainMode: (SustainFilterMode) -> Unit,
     hasMicPermission: Boolean,
     errorHint: String?,
     onStart: () -> Unit
@@ -319,7 +330,7 @@ private fun BatchIdleContent(
                         ) {
                             BatchInfoChip(
                                 icon = Icons.Rounded.Air,
-                                label = "Nefes filtresi · 280 ms",
+                                label = "Nefes · 280 ms",
                                 tint = IznikTurquoise,
                                 container = IznikContainer
                             )
@@ -329,6 +340,58 @@ private fun BatchIdleContent(
                                 tint = BrassGoldBright,
                                 container = BrassGoldContainer
                             )
+                        }
+
+                        // Compact Asma Kalış (Sustain Filter) selector
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Asma Kalış (Nağme Eleme)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedStoneText
+                                )
+                                Text(
+                                    text = sustainMode.shortDesc,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = IznikTurquoise
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SustainFilterMode.entries.forEach { mode ->
+                                    val selected = sustainMode == mode
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onSelectSustainMode(mode) },
+                                        label = {
+                                            Text(
+                                                text = mode.label,
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                                ),
+                                                maxLines = 1
+                                            )
+                                        },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = IznikContainer,
+                                            selectedLabelColor = IznikTurquoise
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("batch_sustain_chip_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
                         }
 
                         Button(
@@ -840,22 +903,33 @@ private fun BatchResultContent(
                         modifier = Modifier.padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Basılan Notalar (Süre Dağılımı)",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = ParchmentText,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "Süsleme < 120 ms elendi",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = DimSlateText
-                            )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Basılan Notalar (Süre Dağılımı)",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = ParchmentText,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (report.filteredOrnamentMs >= 100L) {
+                                    Text(
+                                        text = "Elenen nağme: ${String.format(Locale.US, "%.1f sn", report.filteredOrnamentMs / 1000.0)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = IznikTurquoise
+                                    )
+                                }
+                            }
+                            if (report.sustainModeLabel.isNotBlank()) {
+                                Text(
+                                    text = "${report.sustainModeLabel} · ${report.sustainModeSummary}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = DimSlateText
+                                )
+                            }
                         }
                         report.noteStats.forEachIndexed { idx, stat ->
                             NoteBarRow(stat = stat, maxShare = maxShare, isPrimary = idx == 0)
@@ -1079,6 +1153,16 @@ private fun ComparisonCard(
 private fun NoteBarRow(stat: BatchNoteStat, maxShare: Int, isPrimary: Boolean) {
     val barFraction = (stat.sharePercent.toFloat() / maxShare.toFloat()).coerceIn(0.06f, 1f)
     val secStr = String.format(Locale.US, "%.1f sn", stat.totalDurationMs / 1000.0)
+    val labelColor = when {
+        isPrimary -> BrassGoldBright
+        stat.isAnchor -> ParchmentText
+        else -> DimSlateText
+    }
+    val barColor = when {
+        isPrimary -> BrassGold
+        stat.isAnchor -> IznikTurquoise
+        else -> DimSlateText.copy(alpha = 0.45f)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1093,11 +1177,24 @@ private fun NoteBarRow(stat: BatchNoteStat, maxShare: Int, isPrimary: Boolean) {
                 Text(
                     text = stat.perdeName,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (isPrimary) BrassGoldBright else ParchmentText,
-                    fontWeight = if (isPrimary) FontWeight.Bold else FontWeight.Medium,
+                    color = labelColor,
+                    fontWeight = if (isPrimary) FontWeight.Bold else if (stat.isAnchor) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (stat.isAnchor) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isPrimary) BrassGoldContainer else IznikContainer
+                    ) {
+                        Text(
+                            text = "Ana",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isPrimary) BrassGoldBright else IznikTurquoise,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "· ${stat.occurrenceCount}x",
                     style = MaterialTheme.typography.labelSmall,
@@ -1107,12 +1204,12 @@ private fun NoteBarRow(stat: BatchNoteStat, maxShare: Int, isPrimary: Boolean) {
             Text(
                 text = "$secStr  %${stat.sharePercent}",
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isPrimary) BrassGoldBright else MutedStoneText
+                color = if (isPrimary) BrassGoldBright else if (stat.isAnchor) MutedStoneText else DimSlateText
             )
         }
         LinearProgressIndicator(
             progress = { barFraction },
-            color = if (isPrimary) BrassGold else IznikTurquoise,
+            color = barColor,
             trackColor = ObsidianSurfaceHigh,
             strokeCap = StrokeCap.Round,
             modifier = Modifier

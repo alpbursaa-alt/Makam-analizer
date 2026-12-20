@@ -33,9 +33,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Verified
@@ -74,6 +76,7 @@ import com.example.data.FeedEntry
 import com.example.data.Makam
 import com.example.data.ModulationPhase
 import com.example.data.PersonalTemplate
+import com.example.data.SustainFilterMode
 import com.example.data.formatDurationMmSs
 import com.example.ui.AnalysisMode
 import com.example.ui.LiveUiState
@@ -82,6 +85,7 @@ import com.example.ui.components.TunerGauge
 import com.example.ui.theme.AnatolianRose
 import com.example.ui.theme.AnatolianRoseContainer
 import com.example.ui.theme.BrassGold
+import com.example.ui.theme.BrassGoldBright
 import com.example.ui.theme.BrassGoldContainer
 import com.example.ui.theme.DimSlateText
 import com.example.ui.theme.EmeraldConfirm
@@ -105,6 +109,8 @@ fun ListenScreen(
     activeInstrumentLabel: String,
     analysisProfile: AnalysisProfile,
     onSelectAnalysisProfile: (AnalysisProfile) -> Unit,
+    sustainMode: SustainFilterMode,
+    onSelectSustainMode: (SustainFilterMode) -> Unit,
     onToggleMic: () -> Unit,
     onPickFile: () -> Unit,
     onRequestMicPermission: () -> Unit,
@@ -194,6 +200,57 @@ fun ListenScreen(
                                 .weight(1f)
                                 .testTag("profile_chip_${profile.name.lowercase()}")
                         )
+                    }
+                }
+            }
+
+            // 1A-2. Compact 3-level Asma Kalış (Sustain Filter) chip row in Iznik Turquoise
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Asma Kalış (Nağme Eleme)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedStoneText
+                        )
+                        Text(
+                            text = sustainMode.shortDesc,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = IznikTurquoise
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SustainFilterMode.entries.forEach { mode ->
+                            val selected = sustainMode == mode
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onSelectSustainMode(mode) },
+                                label = {
+                                    Text(
+                                        text = mode.label,
+                                        style = MaterialTheme.typography.labelMedium.copy(
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        maxLines = 1
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = IznikContainer,
+                                    selectedLabelColor = IznikTurquoise
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sustain_chip_${mode.name.lowercase()}")
+                            )
+                        }
                     }
                 }
             }
@@ -586,6 +643,81 @@ fun ListenScreen(
                     isVoiced = state.isVoicedNow,
                     confidence = state.currentConfidence
                 )
+            }
+
+            // 4B. Live sustain lock HUD pill while listening / analyzing
+            if (isActive) {
+                item {
+                    val locked = state.isSustainLocked
+                    val dwell = state.isVoicedNow && !locked
+                    val bgColor = when {
+                        locked -> EmeraldContainer
+                        dwell -> BrassGoldContainer
+                        else -> ObsidianSurface
+                    }
+                    val accent = when {
+                        locked -> EmeraldConfirm
+                        dwell -> BrassGoldBright
+                        else -> DimSlateText
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = bgColor,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sustain_lock_hud")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (locked) Icons.Rounded.Lock else Icons.Rounded.Schedule,
+                                        contentDescription = null,
+                                        tint = accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Text(
+                                        text = when {
+                                            locked -> "Ana perde kilitlendi"
+                                            dwell -> "Duruş bekleniyor…"
+                                            else -> "Kararlı ses bekleniyor"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = accent,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                                Text(
+                                    text = "${sustainMode.label} · ${sustainMode.minHoldMs} ms+",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MutedStoneText
+                                )
+                            }
+                            if (dwell) {
+                                LinearProgressIndicator(
+                                    progress = { state.pendingHoldProgress.coerceIn(0f, 1f) },
+                                    color = BrassGoldBright,
+                                    trackColor = ObsidianSurfaceHigh,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(99.dp))
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             // 5. Scrolling Piano-Roll Timeline with active makam guide lines & playback cursor

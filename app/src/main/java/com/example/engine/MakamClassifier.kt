@@ -4,6 +4,7 @@ import com.example.data.AnalysisProfile
 import com.example.data.Makam
 import com.example.data.MakamCandidate
 import com.example.data.PersonalTemplate
+import com.example.data.SustainFilterMode
 import com.example.dsp.KomaSystem
 import kotlin.math.abs
 import kotlin.math.exp
@@ -174,7 +175,8 @@ class MakamClassifier {
         longHalfLifeSec: Double = 12.0,
         calibrationBiasKoma: Double = 0.0,
         perKomaBias: DoubleArray? = null,
-        profile: AnalysisProfile = AnalysisProfile.DENGELI
+        profile: AnalysisProfile = AnalysisProfile.DENGELI,
+        sustainWeight: Double = 1.0
     ) {
         val dtSec = if (lastVoicedTsMs >= 0) {
             ((timestampMs - lastVoicedTsMs).coerceIn(1L, 5000L)) / 1000.0
@@ -237,7 +239,7 @@ class MakamClassifier {
         }
 
         val dwellWeight = (0.6 + (dwellCount.toDouble() / 16.0).coerceAtMost(2.2)) * ornamentFactor
-        val weight = confidence.coerceIn(0.5, 1.0) * dwellWeight
+        val weight = confidence.coerceIn(0.5, 1.0) * dwellWeight * sustainWeight.coerceAtLeast(0.0)
 
         shortHist[bin] += weight
         shortHist[(bin + 1) % BINS] += weight * 0.35
@@ -302,11 +304,24 @@ class MakamClassifier {
         makams: List<Makam>,
         personalTemplates: Map<String, PersonalTemplate>,
         useShortWindow: Boolean = false,
-        profile: AnalysisProfile = AnalysisProfile.DENGELI
+        profile: AnalysisProfile = AnalysisProfile.DENGELI,
+        sustainMode: SustainFilterMode = SustainFilterMode.ORTA
     ): List<MakamCandidate> {
-        val observed = if (useShortWindow) shortHist else longHist
+        val rawObserved = if (useShortWindow) shortHist else longHist
+        val rawEnergy = rawObserved.sum()
+        if (rawEnergy < MIN_ENERGY_FOR_CLASSIFY || makams.isEmpty()) return emptyList()
+
+        // Prune low-energy vibrato/drift leakage bins on a working copy when sustain filtering is active
+        val observed = if (sustainMode.liveNoiseBinFloorRatio > 0.0) {
+            val peak = rawObserved.maxOrNull() ?: 0.0
+            val floor = peak * sustainMode.liveNoiseBinFloorRatio
+            val pruned = DoubleArray(BINS) { i -> if (rawObserved[i] >= floor) rawObserved[i] else 0.0 }
+            if (pruned.sum() >= MIN_ENERGY_FOR_CLASSIFY) pruned else rawObserved
+        } else {
+            rawObserved
+        }
         val energy = observed.sum()
-        if (energy < MIN_ENERGY_FOR_CLASSIFY || makams.isEmpty()) return emptyList()
+        if (energy < MIN_ENERGY_FOR_CLASSIFY) return emptyList()
 
         val obsProb = DoubleArray(BINS) { observed[it] / energy }
         val obsNorm = vectorNorm(observed)

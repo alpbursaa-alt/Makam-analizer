@@ -14,7 +14,8 @@ data class BatchNoteStat(
     val totalDurationMs: Long,
     val sharePercent: Int,
     val occurrenceCount: Int,
-    val avgSignedDeviation: Double
+    val avgSignedDeviation: Double,
+    val isAnchor: Boolean = true
 )
 
 /**
@@ -39,7 +40,10 @@ data class BatchAnalysisReport(
     val dynamicTop: List<MakamCandidate>,
     val isAgreement: Boolean,
     val agreementSummary: String,
-    val rawHistogram: DoubleArray = DoubleArray(KomaSystem.BINS_PER_OCTAVE)
+    val rawHistogram: DoubleArray = DoubleArray(KomaSystem.BINS_PER_OCTAVE),
+    val sustainModeLabel: String = SustainFilterMode.ORTA.label,
+    val sustainModeSummary: String = SustainFilterMode.ORTA.shortDesc,
+    val filteredOrnamentMs: Long = 0L
 )
 
 /**

@@ -27,6 +27,7 @@ import com.example.data.PersonalTemplate
 import com.example.data.PlaybackUiState
 import com.example.data.PreferencesManager
 import com.example.data.SessionSegment
+import com.example.data.SustainFilterMode
 import com.example.data.SynthSettings
 import com.example.data.TimelinePoint
 import com.example.data.db.AppDatabase
@@ -34,6 +35,7 @@ import com.example.data.db.LearningEventEntity
 import com.example.data.db.SessionEntity
 import com.example.dsp.KomaSystem
 import com.example.dsp.PitchFrame
+import com.example.dsp.SustainGate
 import com.example.engine.BatchMakamAnalyzer
 import com.example.engine.MakamClassifier
 import com.example.engine.ModulationTracker
@@ -88,6 +90,8 @@ data class LiveUiState(
     val currentConfidence: Double = 0.0,
     val currentRmsDb: Double = -96.0,
     val isVoicedNow: Boolean = false,
+    val isSustainLocked: Boolean = false,
+    val pendingHoldProgress: Float = 0f,
     val isNoisyEnvironment: Boolean = false,
     val isDroneActive: Boolean = false,
     val droneMakamName: String? = null,
@@ -128,6 +132,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private val filePlayer = FilePlayerController(application)
     private val classifier = MakamClassifier()
     private val modulationTracker = ModulationTracker(minHoldMs = 6500L, minLeadMarginPercent = 15.0)
+    private val liveSustainGate = SustainGate()
+    private val batchSustainGate = SustainGate()
 
     val settings: StateFlow<AppSettings> = prefs.settings
     val filePlayerState: StateFlow<FilePlayerState> = filePlayer.state
@@ -175,9 +181,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private var batchBreathCount: Int = 0
     private var batchPhraseCount: Int = 0
     private var batchStableNoteCount: Int = 0
-    private var batchRunAnchorKoma: Double = Double.NaN
-    private var batchRunAccumMs: Long = 0L
-    private var batchRunCounted: Boolean = false
+    private var batchPrevLocked: Boolean = false
+    private var batchPrevDwellMs: Long = 0L
     private var batchLastUiUpdateMs: Long = -100L
 
     private var activeJob: Job? = null
@@ -200,6 +205,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private fun resetAnalysisStateLocked() {
         classifier.reset()
         modulationTracker.reset()
+        liveSustainGate.reset()
         timelineBuffer.clear()
         consecutiveNoisyFrames = 0
         sessionStartedAtMs = System.currentTimeMillis()
@@ -232,7 +238,10 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             resetAnalysisStateLocked()
             try {
                 audioEngine.capturePitchStream(
-                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    confidenceThresholdProvider = {
+                        (settings.value.confidenceThreshold + settings.value.sustainFilterMode.confidenceFloorBoost)
+                            .coerceAtMost(0.92)
+                    },
                     voiceRangeProvider = { settings.value.voiceRange },
                     engineModeProvider = { settings.value.pitchEngineMode },
                     vibratoSmoothingProvider = { settings.value.vibratoSmoothing },
@@ -282,7 +291,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                 val cfg = settings.value
                 val finalDurationMs = fileDecoder.analyzeAudioFile(
                     uri = uri,
-                    confidenceThreshold = cfg.confidenceThreshold,
+                    confidenceThreshold = (cfg.confidenceThreshold + cfg.sustainFilterMode.confidenceFloorBoost)
+                        .coerceAtMost(0.92),
                     voiceRange = cfg.voiceRange,
                     engineMode = cfg.pitchEngineMode,
                     vibratoSmoothing = cfg.vibratoSmoothing,
@@ -693,6 +703,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private fun resetBatchAccumulatorsLocked() {
         batchFrames.clear()
         batchDynamicClassifier.reset()
+        batchSustainGate.reset()
         batchLastDynamicTop = emptyList()
         batchLastDynamicClassifyMs = -1000L
         batchStartedAtMs = System.currentTimeMillis()
@@ -701,9 +712,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         batchBreathCount = 0
         batchPhraseCount = 0
         batchStableNoteCount = 0
-        batchRunAnchorKoma = Double.NaN
-        batchRunAccumMs = 0L
-        batchRunCounted = false
+        batchPrevLocked = false
+        batchPrevDwellMs = 0L
         batchLastUiUpdateMs = -100L
     }
 
@@ -719,7 +729,10 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             resetBatchAccumulatorsLocked()
             try {
                 audioEngine.capturePitchStream(
-                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    confidenceThresholdProvider = {
+                        (settings.value.confidenceThreshold + settings.value.sustainFilterMode.confidenceFloorBoost)
+                            .coerceAtMost(0.92)
+                    },
                     voiceRangeProvider = { settings.value.voiceRange },
                     engineModeProvider = { settings.value.pitchEngineMode },
                     vibratoSmoothingProvider = { settings.value.vibratoSmoothing },
@@ -778,34 +791,37 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             if (isNewPhrase) {
                 batchPhraseCount++
                 if (batchPhraseCount > 1) batchBreathCount++
-                batchRunAnchorKoma = reading.continuousKoma
-                batchRunAccumMs = stepMs
-                batchRunCounted = false
-            } else if (!batchRunAnchorKoma.isNaN() && kotlin.math.abs(reading.continuousKoma - batchRunAnchorKoma) <= 1.15) {
-                batchRunAccumMs += stepMs
-                if (!batchRunCounted && batchRunAccumMs >= BatchMakamAnalyzer.MIN_NOTE_DURATION_MS) {
-                    batchStableNoteCount++
-                    batchRunCounted = true
-                }
-            } else {
-                batchRunAnchorKoma = reading.continuousKoma
-                batchRunAccumMs = stepMs
-                batchRunCounted = false
             }
 
-            // Quietly feed the isolated dynamic engine on the exact same audio stream
-            batchDynamicClassifier.addObservation(
+            val gateOut = batchSustainGate.process(
                 timestampMs = frame.timestampMs,
-                freqHz = frame.freqHz,
-                confidence = frame.confidence,
                 continuousKoma = reading.continuousKoma,
-                deviationKoma = reading.deviationKoma,
-                shortHalfLifeSec = cfg.shortWindowSec,
-                longHalfLifeSec = cfg.longWindowSec * 0.45,
-                calibrationBiasKoma = cfg.calibrationBiasKoma,
-                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
-                profile = cfg.analysisProfile
+                confidence = frame.confidence,
+                baseConfidenceThreshold = cfg.confidenceThreshold,
+                mode = cfg.sustainFilterMode
             )
+            if (gateOut.isLocked && (!batchPrevLocked || gateOut.dwellMs < batchPrevDwellMs)) {
+                batchStableNoteCount++
+            }
+            batchPrevLocked = gateOut.isLocked
+            batchPrevDwellMs = gateOut.dwellMs
+
+            if (gateOut.acceptedForHistogram) {
+                // Quietly feed the isolated dynamic engine on the exact same audio stream
+                batchDynamicClassifier.addObservation(
+                    timestampMs = frame.timestampMs,
+                    freqHz = frame.freqHz,
+                    confidence = frame.confidence,
+                    continuousKoma = gateOut.stabilizedKoma,
+                    deviationKoma = reading.deviationKoma,
+                    shortHalfLifeSec = cfg.shortWindowSec,
+                    longHalfLifeSec = cfg.longWindowSec * 0.45,
+                    calibrationBiasKoma = cfg.calibrationBiasKoma,
+                    perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
+                    profile = cfg.analysisProfile,
+                    sustainWeight = gateOut.weightScale
+                )
+            }
         }
 
         if (frame.timestampMs - batchLastDynamicClassifyMs >= 220L) {
@@ -816,7 +832,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                 makams = currentMakams,
                 personalTemplates = currentTemplates,
                 useShortWindow = false,
-                profile = cfg.analysisProfile
+                profile = cfg.analysisProfile,
+                sustainMode = cfg.sustainFilterMode
             )
         }
 
@@ -859,7 +876,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     makams = currentMakams,
                     personalTemplates = currentTemplates,
                     useShortWindow = false,
-                    profile = cfg.analysisProfile
+                    profile = cfg.analysisProfile,
+                    sustainMode = cfg.sustainFilterMode
                 )
             }
             val report = BatchMakamAnalyzer.analyze(
@@ -870,7 +888,9 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                 referenceA4Hz = cfg.referenceA4Hz,
                 ahenkOffsetKoma = cfg.ahenk.offsetKoma,
                 calibrationBiasKoma = cfg.calibrationBiasKoma,
-                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null
+                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
+                baseConfidenceThreshold = cfg.confidenceThreshold,
+                sustainMode = cfg.sustainFilterMode
             )
             if (sessionGeneration.get() != myGen) return@launch
             if (report == null) {
@@ -982,6 +1002,9 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         }
         val noisyWarn = consecutiveNoisyFrames >= 18
 
+        var isSustainLockedNow = false
+        var holdProgressNow = 0f
+
         if (frame.isVoiced) {
             val rawReading = KomaSystem.analyzeFrequency(
                 freqHz = frame.freqHz,
@@ -1001,24 +1024,37 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             lastDisplayVoicedTsMs = frame.timestampMs
             reading = rawReading.copy(deviationKoma = displaySmoothedDev)
 
-            classifier.addObservation(
+            val gateOut = liveSustainGate.process(
                 timestampMs = frame.timestampMs,
-                freqHz = frame.freqHz,
+                continuousKoma = rawReading.continuousKoma,
                 confidence = frame.confidence,
-                continuousKoma = rawReading.continuousKoma,
-                deviationKoma = rawReading.deviationKoma,
-                shortHalfLifeSec = cfg.shortWindowSec,
-                longHalfLifeSec = cfg.longWindowSec * 0.45,
-                calibrationBiasKoma = cfg.calibrationBiasKoma,
-                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
-                profile = profile
+                baseConfidenceThreshold = cfg.confidenceThreshold,
+                mode = cfg.sustainFilterMode
             )
-            modulationTracker.recordPitchSample(
-                continuousKoma = rawReading.continuousKoma,
-                absDevKoma = kotlin.math.abs(rawReading.deviationKoma),
-                currentConf = curMod.activeConfidence,
-                signedDevKoma = rawReading.deviationKoma
-            )
+            isSustainLockedNow = gateOut.isLocked
+            holdProgressNow = gateOut.holdProgress
+
+            if (gateOut.acceptedForHistogram) {
+                classifier.addObservation(
+                    timestampMs = frame.timestampMs,
+                    freqHz = frame.freqHz,
+                    confidence = frame.confidence,
+                    continuousKoma = gateOut.stabilizedKoma,
+                    deviationKoma = rawReading.deviationKoma,
+                    shortHalfLifeSec = cfg.shortWindowSec,
+                    longHalfLifeSec = cfg.longWindowSec * 0.45,
+                    calibrationBiasKoma = cfg.calibrationBiasKoma,
+                    perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
+                    profile = profile,
+                    sustainWeight = gateOut.weightScale
+                )
+                modulationTracker.recordPitchSample(
+                    continuousKoma = gateOut.stabilizedKoma,
+                    absDevKoma = kotlin.math.abs(rawReading.deviationKoma),
+                    currentConf = curMod.activeConfidence,
+                    signedDevKoma = rawReading.deviationKoma
+                )
+            }
             if (frame.timestampMs - lastTimelineTsMs >= 55L) {
                 lastTimelineTsMs = frame.timestampMs
                 timelineBuffer.addLast(
@@ -1042,8 +1078,21 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             val currentMakams = makams.value
             val currentTemplates = personalTemplates.value
             val profile = cfg.analysisProfile
-            topLong = classifier.classify(currentMakams, currentTemplates, useShortWindow = false, profile = profile)
-            val topShort = classifier.classify(currentMakams, currentTemplates, useShortWindow = true, profile = profile)
+            val sustainMode = cfg.sustainFilterMode
+            topLong = classifier.classify(
+                currentMakams,
+                currentTemplates,
+                useShortWindow = false,
+                profile = profile,
+                sustainMode = sustainMode
+            )
+            val topShort = classifier.classify(
+                currentMakams,
+                currentTemplates,
+                useShortWindow = true,
+                profile = profile,
+                sustainMode = sustainMode
+            )
             modSnap = modulationTracker.update(
                 timestampMs = frame.timestampMs,
                 longTop = topLong,
@@ -1065,6 +1114,8 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     currentConfidence = if (frame.isVoiced) frame.confidence else it.currentConfidence * 0.9,
                     currentRmsDb = frame.rmsDb,
                     isVoicedNow = frame.isVoiced,
+                    isSustainLocked = isSustainLockedNow,
+                    pendingHoldProgress = holdProgressNow,
                     isNoisyEnvironment = noisyWarn,
                     topCandidates = topLong,
                     modulation = modSnap,
@@ -1355,6 +1406,11 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     fun selectAnalysisProfile(profile: AnalysisProfile) {
         prefs.update { it.copy(analysisProfile = profile) }
         showToast("${profile.label} profil etkin · ${profile.shortDesc}")
+    }
+
+    fun selectSustainFilterMode(mode: SustainFilterMode) {
+        prefs.update { it.copy(sustainFilterMode = mode) }
+        showToast("${mode.label} asma kalış etkin · ${mode.shortDesc}")
     }
 
     fun resetCalibration() {

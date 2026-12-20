@@ -272,6 +272,8 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     activeInstrumentLabel = settings.synth.instrument.label,
                     analysisProfile = settings.analysisProfile,
                     onSelectAnalysisProfile = { vm.selectAnalysisProfile(it) },
+                    sustainMode = settings.sustainFilterMode,
+                    onSelectSustainMode = { vm.selectSustainFilterMode(it) },
                     onToggleMic = {
                         if (liveState.mode == AnalysisMode.LIVE_MIC || liveState.mode == AnalysisMode.FILE_ANALYSIS) {
                             vm.stopCurrentSession(openFeedback = true)
@@ -292,6 +294,8 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     state = batchState,
                     makams = makams,
                     analysisProfile = settings.analysisProfile,
+                    sustainMode = settings.sustainFilterMode,
+                    onSelectSustainMode = { vm.selectSustainFilterMode(it) },
                     hasMicPermission = hasMicPermission,
                     onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                     onStartRecording = { vm.startBatchAnalysis() },

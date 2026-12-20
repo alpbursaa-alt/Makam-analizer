@@ -634,4 +634,110 @@ class MakamEngineUnitTest {
         )
         assertEquals(null, report)
     }
+
+    @Test
+    fun sustainGateMergesVibratoAndRejectsShortOrnamentsAndLowConfidence() {
+        val gate = com.example.dsp.SustainGate()
+        val mode = com.example.data.SustainFilterMode.SIKI
+        val baseConf = 0.70 // effective floor in SIKI = 0.82
+
+        // 1. Low-confidence trembling frame must be rejected
+        val lowConf = gate.process(
+            timestampMs = 0L,
+            continuousKoma = 17.0,
+            confidence = 0.76,
+            baseConfidenceThreshold = baseConf,
+            mode = mode
+        )
+        assertTrue("Expected low-conf frame rejected in SIKI", !lowConf.acceptedForHistogram)
+        assertTrue(!lowConf.isLocked)
+
+        // 2. Brief 80 ms nağme must NOT qualify in SIKI (minHoldMs = 420 ms)
+        var t = 100L
+        var lastShort = lowConf
+        repeat(4) {
+            lastShort = gate.process(t, 36.0, 0.90, baseConf, mode)
+            t += 20L
+        }
+        assertTrue("80 ms nağme must not be locked in SIKI", !lastShort.isLocked)
+        assertTrue("80 ms nağme must be rejected in SIKI", !lastShort.acceptedForHistogram)
+
+        // 3. Sustained note with ±1.8 koma vibrato around Segâh (17.0) must merge into ONE centroid & lock
+        val wobble = listOf(17.0, 18.8, 15.2, 18.2, 15.8, 17.5, 16.5, 17.2)
+        var lastLocked = lastShort
+        repeat(28) { i ->
+            lastLocked = gate.process(t, wobble[i % wobble.size], 0.92, baseConf, mode)
+            t += 20L
+        }
+        assertTrue("Expected sustained vibrato tone to lock", lastLocked.isLocked)
+        assertTrue("Expected locked frame accepted", lastLocked.acceptedForHistogram)
+        assertTrue(
+            "Expected merged vibrato centroid near 17.0, got ${lastLocked.stabilizedKoma}",
+            abs(lastLocked.stabilizedKoma - 17.0) < 0.65
+        )
+    }
+
+    @Test
+    fun batchAnalyzerSikiModeIsolatesDominantSustainedAnchorsUnderVibrato() {
+        val hicaz = Makam(
+            id = "hicaz", ad = "Hicaz", dizi = listOf(0, 5, 17, 22, 31, 39, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.85, 0.9, 0.5, 0.5, 0.4, 0.55),
+            guclu = 22, seyir = "cikici-inici", ayirtedici = listOf(5, 17), varsayilanKararPerde = 9
+        )
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48), varsayilanKararPerde = 0
+        )
+
+        val frames = mutableListOf<com.example.dsp.PitchFrame>()
+        var t = 0L
+        val vibratoPattern = listOf(0.0, 1.8, -1.8, 1.2, -1.2, 0.5, -0.5)
+        fun addSustainedVibrato(relKoma: Double, durationMs: Long) {
+            val steps = (durationMs / 20L).toInt().coerceAtLeast(1)
+            repeat(steps) { idx ->
+                val hz = KomaSystem.komaToFreq(9.0 + relKoma + vibratoPattern[idx % vibratoPattern.size])
+                frames.add(com.example.dsp.PitchFrame(t, hz, 0.92, -18.0, true))
+                t += 20L
+            }
+        }
+        fun addNagme(relKoma: Double, durationMs: Long) {
+            val steps = (durationMs / 20L).toInt().coerceAtLeast(1)
+            val hz = KomaSystem.komaToFreq(9.0 + relKoma)
+            repeat(steps) {
+                frames.add(com.example.dsp.PitchFrame(t, hz, 0.90, -20.0, true))
+                t += 20L
+            }
+        }
+
+        // Dominant sustained Hicaz anchors (800 ms+ each with ±1.8 koma vibrato) + brief off-scale nağme blips
+        addSustainedVibrato(22.0, 860)
+        addNagme(33.0, 140)
+        addSustainedVibrato(17.0, 840)
+        addNagme(28.0, 120)
+        addSustainedVibrato(5.0, 820)
+        addNagme(11.0, 160)
+        addSustainedVibrato(0.0, 960)
+        addNagme(42.0, 140)
+        addSustainedVibrato(22.0, 760)
+        addSustainedVibrato(17.0, 720)
+        addSustainedVibrato(5.0, 760)
+        addSustainedVibrato(0.0, 940)
+
+        val report = com.example.engine.BatchMakamAnalyzer.analyze(
+            frames = frames,
+            makams = listOf(hicaz, rast),
+            personalTemplates = emptyMap(),
+            dynamicTop = emptyList(),
+            baseConfidenceThreshold = 0.70,
+            sustainMode = com.example.data.SustainFilterMode.SIKI
+        )
+        assertTrue("Expected non-null SIKI batch report", report != null)
+        report!!
+        assertTrue("Expected filteredOrnamentMs > 0, got ${report.filteredOrnamentMs}", report.filteredOrnamentMs > 0L)
+        assertEquals("hicaz", report.batchTop.first().makam.id)
+        val anchorCount = report.noteStats.count { it.isAnchor }
+        assertTrue("Expected at least 3 dominant anchors, got $anchorCount", anchorCount >= 3)
+        assertTrue("Expected SIKI anchor cap <= 5, got $anchorCount", anchorCount <= 5)
+    }
 }
