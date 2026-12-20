@@ -41,7 +41,7 @@ class MakamEngineUnitTest {
         val pcm440 = FloatArray(PitchTracker.FRAME_SIZE) { i ->
             (0.7 * sin(2.0 * PI * 440.0 * i / sr)).toFloat()
         }
-        val frame440 = tracker.processFrame(pcm440, 0, 100L, confidenceThreshold = 0.70)
+        val frame440 = tracker.processFrame(pcm440, 0, 100L, confidenceThreshold = 0.70, vibratoSmoothing = false)
         assertTrue("Expected voiced frame for 440 Hz", frame440.isVoiced)
         assertTrue("440 Hz estimate off: ${frame440.freqHz}", abs(frame440.freqHz - 440.0) < 3.0)
 
@@ -49,7 +49,7 @@ class MakamEngineUnitTest {
         val pcm220 = FloatArray(PitchTracker.FRAME_SIZE) { i ->
             (0.7 * sin(2.0 * PI * 220.0 * i / sr)).toFloat()
         }
-        val frame220 = tracker.processFrame(pcm220, 0, 200L, confidenceThreshold = 0.70)
+        val frame220 = tracker.processFrame(pcm220, 0, 200L, confidenceThreshold = 0.70, vibratoSmoothing = false)
         assertTrue("Expected voiced frame for 220 Hz", frame220.isVoiced)
         assertTrue("220 Hz estimate off: ${frame220.freqHz}", abs(frame220.freqHz - 220.0) < 2.0)
     }
@@ -832,5 +832,82 @@ class MakamEngineUnitTest {
             4,
             report.noteStats.size
         )
+    }
+
+    @Test
+    fun pitchTrackerSuppressesOctaveGlitchSpikesAndStaysSmooth() {
+        val sr = PitchTracker.TARGET_SAMPLE_RATE
+        val tracker = PitchTracker(sr)
+
+        fun sineFrame(freqHz: Double): FloatArray = FloatArray(PitchTracker.FRAME_SIZE) { i ->
+            (0.60 * sin(2.0 * PI * freqHz * i / sr)).toFloat()
+        }
+
+        val baseHz = 220.0
+        var t = 0L
+        val outputs = mutableListOf<Double>()
+
+        // Establish steady 220 Hz vocal tone across 12 frames (120 ms)
+        repeat(12) {
+            val f = tracker.processFrame(
+                sineFrame(baseHz), 0, t,
+                confidenceThreshold = 0.65,
+                vibratoSmoothing = true,
+                profile = AnalysisProfile.DENGELI
+            )
+            if (f.isVoiced) outputs.add(f.freqHz)
+            t += 10L
+        }
+        assertTrue("Expected steady voiced output", outputs.size >= 10)
+
+        // Inject 1-frame abrupt octave-down (110 Hz) and octave-up (440 Hz) glitches inside the melody
+        val glitchSeq = listOf(220.0, 110.0, 220.0, 220.0, 440.0, 220.0, 220.0, 220.0)
+        val afterGlitches = mutableListOf<Double>()
+        for (hz in glitchSeq) {
+            val f = tracker.processFrame(
+                sineFrame(hz), 0, t,
+                confidenceThreshold = 0.65,
+                vibratoSmoothing = true,
+                profile = AnalysisProfile.DENGELI
+            )
+            if (f.isVoiced) afterGlitches.add(f.freqHz)
+            t += 10L
+        }
+        assertTrue("Expected continuous voiced frames through glitches", afterGlitches.isNotEmpty())
+        for (hz in afterGlitches) {
+            val komaDiff = abs(KomaSystem.freqToContinuousKoma(hz) - KomaSystem.freqToContinuousKoma(baseHz))
+            assertTrue(
+                "Expected single-frame octave glitch to stay smoothed near 220 Hz, got $hz Hz ($komaDiff komas away)",
+                komaDiff < 4.0
+            )
+        }
+    }
+
+    @Test
+    fun pitchTrackerDebouncesShortBurstAndHoldsSoftFade() {
+        val sr = PitchTracker.TARGET_SAMPLE_RATE
+        val tracker = PitchTracker(sr)
+
+        fun sineFrame(freqHz: Double, amp: Double): FloatArray = FloatArray(PitchTracker.FRAME_SIZE) { i ->
+            (amp * sin(2.0 * PI * freqHz * i / sr)).toFloat()
+        }
+
+        // 1. Two-frame short burst (~20 ms) must stay unvoiced in smooth vocal mode
+        val f1 = tracker.processFrame(sineFrame(220.0, 0.5), 0, 0L, vibratoSmoothing = true)
+        val f2 = tracker.processFrame(sineFrame(220.0, 0.5), 0, 10L, vibratoSmoothing = true)
+        assertTrue("1-2 frame burst should be debounced", !f1.isVoiced && !f2.isVoiced)
+
+        // 2. Third consecutive frame confirms real vocal onset
+        val f3 = tracker.processFrame(sineFrame(220.0, 0.5), 0, 20L, vibratoSmoothing = true)
+        assertTrue("Third sustained frame should open voice gate", f3.isVoiced)
+
+        // 3. Soft fade around -44 dB (between CLOSE_RMS_DB -47 and OPEN_RMS_DB -42) stays smoothly open
+        var t = 30L
+        var softFrame = f3
+        repeat(6) {
+            softFrame = tracker.processFrame(sineFrame(220.0, 0.009), 0, t, vibratoSmoothing = true)
+            t += 10L
+        }
+        assertTrue("Soft ezan fade above close threshold should stay voiced", softFrame.isVoiced)
     }
 }

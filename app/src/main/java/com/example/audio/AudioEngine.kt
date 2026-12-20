@@ -25,9 +25,11 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Raw microphone capture using UNPROCESSED (fallback VOICE_RECOGNITION / MIC)
- * with AcousticEchoCanceler, NoiseSuppressor, and AutomaticGainControl explicitly disabled.
- * Optionally writes a local WAV recording only when user enables "Kayıtları sakla".
+ * Smooth microphone capture tuned for natural human voice/ezan recitation:
+ * uses VOICE_RECOGNITION (fallback MIC / UNPROCESSED) with OEM speech effects disabled,
+ * then applies a lightweight DC-blocker/high-pass (~65 Hz) and gentle low-pass pre-filter
+ * before pitch analysis so breath pops and harsh hiss never disturb the pitch curve.
+ * Optionally writes the raw local WAV recording only when user enables "Kayıtları sakla".
  */
 class AudioEngine(private val context: Context) {
 
@@ -103,6 +105,12 @@ class AudioEngine(private val context: Context) {
         var samplesSinceHop = 0
         var totalSamples = 0L
 
+        // Lightweight musical vocal pre-conditioning filter (HPF ~65 Hz + LPF ~1.6/2.4 kHz)
+        var prevIn = 0f
+        var hpfOut = 0f
+        var lpfOut = 0f
+        val hpfCoeff = 0.982f
+
         try {
             audioRecord.startRecording()
             if (audioRecord.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -141,9 +149,23 @@ class AudioEngine(private val context: Context) {
                     totalPcmBytesWritten += readCount * 2L
                 }
 
+                val activeMode = engineModeProvider()
+                // Smooth low-pass corner: ~1.6 kHz for vocal/ezan, ~2.4 kHz for instruments
+                val lpfAlpha = if (activeMode == com.example.data.PitchEngineMode.HARMONIC_INSTRUMENT) {
+                    0.50f
+                } else {
+                    0.36f
+                }
+
                 for (i in 0 until readCount) {
-                    val sample = readShorts[i] / 32768.0f
-                    ringBuffer[ringWrite] = sample
+                    val rawSample = readShorts[i] / 32768.0f
+                    // 1-pole DC blocker / high-pass removes breath pops and handling rumble
+                    hpfOut = rawSample - prevIn + hpfCoeff * hpfOut
+                    prevIn = rawSample
+                    // 1-pole gentle low-pass tames harsh hiss/sibilance without shifting pitch
+                    lpfOut += lpfAlpha * (hpfOut - lpfOut)
+
+                    ringBuffer[ringWrite] = lpfOut
                     ringWrite = (ringWrite + 1) % ringBuffer.size
                     samplesSinceHop++
                     totalSamples++
@@ -203,13 +225,13 @@ class AudioEngine(private val context: Context) {
         minBufBytes: Int
     ): AudioRecord? {
         val sources = intArrayOf(
-            MediaRecorder.AudioSource.UNPROCESSED,
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.UNPROCESSED
         )
         for (source in sources) {
             try {
-                val rec = AudioRecord(source, sampleRate, channelConfig, encoding, minBufBytes * 2)
+                val rec = AudioRecord(source, sampleRate, channelConfig, encoding, minBufBytes * 3)
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
                     return rec
                 } else {

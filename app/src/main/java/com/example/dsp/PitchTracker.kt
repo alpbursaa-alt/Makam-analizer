@@ -34,8 +34,11 @@ class PitchTracker(
         const val FRAME_SIZE = 1024 // ~46.4 ms analysis window
         const val HOP_SIZE = 220    // ~10.0 ms hop interval
         private const val MEDIAN_WINDOW = 5
-        private const val SILENCE_RMS_DB = -46.0
-        private const val NOISY_ZCR_THRESHOLD = 0.30
+        private const val OPEN_RMS_DB = -42.0
+        private const val CLOSE_RMS_DB = -47.0
+        private const val ONSET_DEBOUNCE_FRAMES = 3
+        private const val RELEASE_HANGOVER_FRAMES = 2
+        private const val NOISY_ZCR_THRESHOLD = 0.28
         private val PYIN_THRESHOLDS = doubleArrayOf(0.08, 0.12, 0.16, 0.20, 0.25)
     }
 
@@ -44,12 +47,24 @@ class PitchTracker(
     private val recentFreqs = ArrayDeque<Double>(12)
     private var lastValidFreq: Double = 0.0
     private var smoothedLogFreq: Double = Double.NaN
+    private var stage2LogFreq: Double = Double.NaN
+    private var smoothedRmsDb: Double = -96.0
+    private var smoothedConfidence: Double = 0.0
+    private var gateOpen: Boolean = false
+    private var onsetRawFrames: Int = 0
+    private var hangoverFrames: Int = 0
     private var lastVoicedTimestampMs: Long = -1L
 
     fun reset() {
         recentFreqs.clear()
         lastValidFreq = 0.0
         smoothedLogFreq = Double.NaN
+        stage2LogFreq = Double.NaN
+        smoothedRmsDb = -96.0
+        smoothedConfidence = 0.0
+        gateOpen = false
+        onsetRawFrames = 0
+        hangoverFrames = 0
         lastVoicedTimestampMs = -1L
     }
 
@@ -79,12 +94,21 @@ class PitchTracker(
             prevSample = s
         }
         val rms = sqrt(sumSq / FRAME_SIZE)
-        val rmsDb = if (rms > 1e-9) 20.0 * log10(rms) else -96.0
+        val rawRmsDb = if (rms > 1e-9) 20.0 * log10(rms) else -96.0
+        // Smooth RMS envelope (fast attack, gentle release) so ezan swells don't chatter
+        smoothedRmsDb = if (smoothedRmsDb <= -95.0 || !vibratoSmoothing) {
+            rawRmsDb
+        } else {
+            val envAlpha = if (rawRmsDb > smoothedRmsDb) 0.42 else 0.14
+            smoothedRmsDb + envAlpha * (rawRmsDb - smoothedRmsDb)
+        }
+        val rmsDb = smoothedRmsDb
         val zcr = zeroCrossings.toDouble() / FRAME_SIZE
         val isNoisy = (zcr > NOISY_ZCR_THRESHOLD && rmsDb > -38.0) || peakAbs > 0.985f
 
-        if (rmsDb < SILENCE_RMS_DB || zcr > 0.38) {
-            return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false, isNoisy = isNoisy)
+        val effectiveGateDb = if (gateOpen) CLOSE_RMS_DB else OPEN_RMS_DB
+        if (rmsDb < effectiveGateDb || zcr > 0.36) {
+            return handleUnvoiced(timestampMs, rmsDb, isNoisy, vibratoSmoothing)
         }
 
         val minTau = (sampleRate / voiceRange.maxHz).toInt().coerceAtLeast(16)
@@ -194,30 +218,63 @@ class PitchTracker(
         val rawFreq = sampleRate / betterTau
         val baseConfidence = (1.0 - bestCmnd).coerceIn(0.0, 1.0)
         val pYinBoost = (voteCount.toDouble() / PYIN_THRESHOLDS.size) * 0.14
-        val confidence = (baseConfidence * 0.90 + pYinBoost).coerceIn(0.0, 1.0)
-
-        if (confidence < confidenceThreshold || rawFreq < voiceRange.minHz || rawFreq > voiceRange.maxHz) {
-            return PitchFrame(timestampMs, rawFreq, confidence, rmsDb, isVoiced = false, isNoisy = isNoisy)
+        val rawConfidence = (baseConfidence * 0.90 + pYinBoost).coerceIn(0.0, 1.0)
+        smoothedConfidence = if (smoothedConfidence <= 0.01 || !vibratoSmoothing) {
+            rawConfidence
+        } else {
+            smoothedConfidence + 0.28 * (rawConfidence - smoothedConfidence)
         }
 
-        // 6. Reset stale continuity memory after silence so new phrases don't snap to an old octave
-        if (lastVoicedTimestampMs >= 0L && (timestampMs - lastVoicedTimestampMs) > profile.silenceResetMs) {
+        val effectiveConf = if (gateOpen && vibratoSmoothing) {
+            (confidenceThreshold - 0.06).coerceAtLeast(0.45)
+        } else {
+            confidenceThreshold
+        }
+        if (rawConfidence < effectiveConf || rawFreq < voiceRange.minHz || rawFreq > voiceRange.maxHz) {
+            return handleUnvoiced(timestampMs, rmsDb, isNoisy, vibratoSmoothing)
+        }
+
+        // Vocal onset debounce: ignore 1-2 frame clicks/consonants in smooth live mode
+        if (vibratoSmoothing && !gateOpen) {
+            onsetRawFrames++
+            if (onsetRawFrames < ONSET_DEBOUNCE_FRAMES) {
+                return PitchFrame(timestampMs, rawFreq, smoothedConfidence * 0.5, rmsDb, isVoiced = false, isNoisy = isNoisy)
+            }
+        }
+        gateOpen = true
+        hangoverFrames = 0
+        onsetRawFrames = ONSET_DEBOUNCE_FRAMES
+
+        // 6. Reset stale continuity memory only after a real breath/silence pause
+        val silenceResetMs = maxOf(profile.silenceResetMs, 850L)
+        if (lastVoicedTimestampMs >= 0L && (timestampMs - lastVoicedTimestampMs) > silenceResetMs) {
             recentFreqs.clear()
             lastValidFreq = 0.0
             smoothedLogFreq = Double.NaN
+            stage2LogFreq = Double.NaN
+        }
+        val dtSec = if (lastVoicedTimestampMs >= 0L) {
+            ((timestampMs - lastVoicedTimestampMs).coerceIn(5L, 250L)) / 1000.0
+        } else {
+            0.01
         }
 
-        // Continuity + profile-sized median filter octave jump suppression
+        // Continuity octave / 12th-harmonic jump suppression against last stable pitch
         var correctedFreq = rawFreq
         if (lastValidFreq > 0.0) {
             val ratio = rawFreq / lastValidFreq
-            if (ratio in 1.92..2.08 && (bestTau * 2) < maxTau && cmndBuffer[bestTau * 2] < 0.35) {
+            if (ratio in 1.85..2.15 && (bestTau * 2) < maxTau && cmndBuffer[bestTau * 2] < 0.45) {
                 correctedFreq = rawFreq * 0.5
-            } else if (ratio in 0.48..0.52 && (bestTau / 2) >= minTau && cmndBuffer[bestTau / 2] < 0.35) {
+            } else if (ratio in 0.46..0.54 && (bestTau / 2) >= minTau && cmndBuffer[bestTau / 2] < 0.45) {
                 correctedFreq = rawFreq * 2.0
+            } else if (ratio in 2.85..3.15 && (bestTau * 3) < maxTau && cmndBuffer[bestTau * 3] < 0.42) {
+                correctedFreq = rawFreq / 3.0
+            } else if (ratio in 0.31..0.36 && (bestTau / 3) >= minTau && cmndBuffer[bestTau / 3] < 0.42) {
+                correctedFreq = rawFreq * 3.0
             }
         }
 
+        // Rolling median filter strictly rejects 1-3 frame vocal cracks and pitch glitches
         recentFreqs.addLast(correctedFreq)
         val targetMedianWin = profile.medianWindow.coerceIn(MEDIAN_WINDOW, 11)
         while (recentFreqs.size > targetMedianWin) {
@@ -225,35 +282,43 @@ class PitchTracker(
         }
         val medianFreq = if (recentFreqs.size >= 3) {
             val sorted = recentFreqs.sorted()
-            val med = sorted[sorted.size / 2]
-            if (abs(ln(correctedFreq / med) / ln(2.0)) > 0.45) med else correctedFreq
+            sorted[sorted.size / 2]
         } else {
             correctedFreq
         }
 
-        // 7. Adaptive vibrato / ornamentation smoothing in log-frequency space
+        // 7. Two-stage cascaded log-frequency smoother + human vocal slew-rate limiter
         val finalFreq = if (vibratoSmoothing) {
             val logF = ln(medianFreq)
-            if (smoothedLogFreq.isNaN()) {
+            if (smoothedLogFreq.isNaN() || stage2LogFreq.isNaN()) {
                 smoothedLogFreq = logF
+                stage2LogFreq = logF
             } else {
-                val semitoneJump = abs(logF - smoothedLogFreq) * 12.0 / ln(2.0)
-                val baseSteady = if (engineMode == PitchEngineMode.HARMONIC_INSTRUMENT) {
-                    profile.pitchAlphaSteady * 0.88
+                val maxKomasPerSec = when (profile) {
+                    AnalysisProfile.HIZLI -> 68.0
+                    AnalysisProfile.DENGELI -> 44.0
+                    AnalysisProfile.OTURAKLI -> 30.0
+                }
+                val maxLogStep = (maxKomasPerSec * dtSec) * (ln(2.0) / KomaSystem.KOMAS_PER_OCTAVE.toDouble())
+                val clampedTarget = smoothedLogFreq + (logF - smoothedLogFreq).coerceIn(-maxLogStep * 1.4, maxLogStep * 1.4)
+
+                val baseAlpha = (if (engineMode == PitchEngineMode.HARMONIC_INSTRUMENT) {
+                    profile.pitchAlphaSteady * 0.85
                 } else {
                     profile.pitchAlphaSteady
-                }
-                // Progressive smooth transition between calm vibrato filtering and real note movement
-                val alpha = when {
-                    semitoneJump > 2.2 -> profile.pitchAlphaJump
-                    semitoneJump > 1.0 -> (baseSteady + profile.pitchAlphaJump) * 0.52
-                    else -> baseSteady
-                }.coerceIn(0.08, 0.85)
-                smoothedLogFreq += alpha * (logF - smoothedLogFreq)
+                }).coerceIn(0.08, 0.38)
+
+                // Stage 1 suppresses fast jitter; Stage 2 delivers silky critically-damped motion
+                smoothedLogFreq += baseAlpha * (clampedTarget - smoothedLogFreq)
+                val delta2 = (smoothedLogFreq - stage2LogFreq).coerceIn(-maxLogStep, maxLogStep)
+                val stage2Alpha = (baseAlpha * 0.88).coerceIn(0.08, 0.34)
+                stage2LogFreq += stage2Alpha * delta2
             }
-            exp(smoothedLogFreq)
+            exp(stage2LogFreq)
         } else {
-            smoothedLogFreq = ln(medianFreq)
+            val logF = ln(medianFreq)
+            smoothedLogFreq = logF
+            stage2LogFreq = logF
             medianFreq
         }
 
@@ -263,10 +328,35 @@ class PitchTracker(
         return PitchFrame(
             timestampMs = timestampMs,
             freqHz = finalFreq,
-            confidence = confidence,
+            confidence = smoothedConfidence,
             rmsDb = rmsDb,
             isVoiced = true,
             isNoisy = isNoisy
         )
+    }
+
+    private fun handleUnvoiced(
+        timestampMs: Long,
+        rmsDb: Double,
+        isNoisy: Boolean,
+        smoothHangover: Boolean
+    ): PitchFrame {
+        onsetRawFrames = 0
+        smoothedConfidence *= 0.80
+        // Keep a tiny legato hangover so breathy micro-dips don't slice held ezan phrases
+        if (smoothHangover && gateOpen && lastValidFreq > 0.0 && hangoverFrames < RELEASE_HANGOVER_FRAMES) {
+            hangoverFrames++
+            return PitchFrame(
+                timestampMs = timestampMs,
+                freqHz = lastValidFreq,
+                confidence = smoothedConfidence,
+                rmsDb = rmsDb,
+                isVoiced = true,
+                isNoisy = isNoisy
+            )
+        }
+        gateOpen = false
+        hangoverFrames = 0
+        return PitchFrame(timestampMs, 0.0, 0.0, rmsDb, isVoiced = false, isNoisy = isNoisy)
     }
 }

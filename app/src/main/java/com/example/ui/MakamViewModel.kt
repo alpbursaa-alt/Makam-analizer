@@ -191,6 +191,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private var lastTimelineTsMs: Long = -100L
     private var lastUiUpdateTsMs: Long = -100L
     private var consecutiveNoisyFrames: Int = 0
+    private var displayStage1Koma: Double = Double.NaN
     private var displaySmoothedKoma: Double = Double.NaN
     private var displaySmoothedDev: Double = 0.0
     private var lastDisplayVoicedTsMs: Long = -1L
@@ -212,6 +213,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
         lastClassifyTsMs = -1000L
         lastTimelineTsMs = -100L
         lastUiUpdateTsMs = -100L
+        displayStage1Koma = Double.NaN
         displaySmoothedKoma = Double.NaN
         displaySmoothedDev = 0.0
         lastDisplayVoicedTsMs = -1L
@@ -1013,13 +1015,28 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                 detectedTonicKoma = curMod.activeTonicKoma
             )
             val profile = cfg.analysisProfile
-            val gapReset = lastDisplayVoicedTsMs >= 0L && (frame.timestampMs - lastDisplayVoicedTsMs) > profile.silenceResetMs
-            if (gapReset || displaySmoothedKoma.isNaN() || kotlin.math.abs(rawReading.continuousKoma - displaySmoothedKoma) > 16.0) {
+            val dtSec = if (lastDisplayVoicedTsMs >= 0L) {
+                ((frame.timestampMs - lastDisplayVoicedTsMs).coerceIn(5L, 250L)) / 1000.0
+            } else 0.01
+            val gapReset = lastDisplayVoicedTsMs >= 0L && (frame.timestampMs - lastDisplayVoicedTsMs) > maxOf(profile.silenceResetMs, 1200L)
+            if (gapReset || displaySmoothedKoma.isNaN() || displayStage1Koma.isNaN()) {
+                displayStage1Koma = rawReading.continuousKoma
                 displaySmoothedKoma = rawReading.continuousKoma
                 displaySmoothedDev = rawReading.deviationKoma
             } else {
-                displaySmoothedKoma += profile.displayKomaEmaAlpha * (rawReading.continuousKoma - displaySmoothedKoma)
-                displaySmoothedDev += profile.displayDevEmaAlpha * (rawReading.deviationKoma - displaySmoothedDev)
+                // Two-stage critically damped smoother with human slew-rate cap (never teleports on glitches)
+                val maxKomasPerSec = when (profile) {
+                    AnalysisProfile.HIZLI -> 62.0
+                    AnalysisProfile.DENGELI -> 38.0
+                    AnalysisProfile.OTURAKLI -> 26.0
+                }
+                val maxStep = maxKomasPerSec * dtSec
+                val targetDiff = (rawReading.continuousKoma - displayStage1Koma).coerceIn(-maxStep * 1.6, maxStep * 1.6)
+                val a1 = (profile.displayKomaEmaAlpha * 0.62).coerceIn(0.10, 0.34)
+                val a2 = (profile.displayKomaEmaAlpha * 0.50).coerceIn(0.08, 0.28)
+                displayStage1Koma += a1 * targetDiff
+                displaySmoothedKoma += (displayStage1Koma - displaySmoothedKoma).coerceIn(-maxStep, maxStep) * a2
+                displaySmoothedDev += (profile.displayDevEmaAlpha * 0.65).coerceIn(0.08, 0.30) * (rawReading.deviationKoma - displaySmoothedDev)
             }
             lastDisplayVoicedTsMs = frame.timestampMs
             reading = rawReading.copy(deviationKoma = displaySmoothedDev)
@@ -1055,7 +1072,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                     signedDevKoma = rawReading.deviationKoma
                 )
             }
-            if (frame.timestampMs - lastTimelineTsMs >= 55L) {
+            if (frame.timestampMs - lastTimelineTsMs >= 45L) {
                 lastTimelineTsMs = frame.timestampMs
                 timelineBuffer.addLast(
                     TimelinePoint(
@@ -1067,7 +1084,7 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
                         colorHex = curMod.activeMakam?.renkHex ?: "#E5A93C"
                     )
                 )
-                while (timelineBuffer.size > 360) timelineBuffer.removeFirst()
+                while (timelineBuffer.size > 320) timelineBuffer.removeFirst()
             }
         }
 
