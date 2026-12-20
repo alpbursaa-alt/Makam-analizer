@@ -35,11 +35,12 @@ object KomaSystem {
     }
 
     /**
-     * Primary Arel-Ezgi-Uzdilek perde names mapped onto the 53-koma octave starting from Rast = 0.
+     * Primary Arel-Ezgi-Uzdilek 24-perde map anchored on the 1, 4, 5, 8, 9 koma
+     * interval system starting from Rast = 0.
      */
     private val RAST_BASED_PERDE_MAP = mapOf(
         0 to "Rast",
-        1 to "Kaba Nîm Zirgüle+",
+        1 to "Dik Rast",
         4 to "Nîm Zirgüle",
         5 to "Zirgüle",
         8 to "Dik Zirgüle",
@@ -64,8 +65,12 @@ object KomaSystem {
         52 to "Dik Mâhûr"
     )
 
+    /** Canonical 24-perde AEU positions in [0..52] sorted ascending. */
+    val AEU_24_PERDE_KOMAS: IntArray = RAST_BASED_PERDE_MAP.keys.sorted().toIntArray()
+
     private val DEGREE_LABELS_FROM_KARAR = mapOf(
         0 to "Karar",
+        1 to "Koma 2'li",
         4 to "Küçük 2'li",
         5 to "Artık 2'li-",
         8 to "Eksik 2'li+",
@@ -86,7 +91,8 @@ object KomaSystem {
         44 to "Küçük 7'li",
         45 to "Dik Acem",
         48 to "Mücenneb 7'li",
-        49 to "Büyük 7'li"
+        49 to "Büyük 7'li",
+        52 to "Yeden"
     )
 
     private val WESTERN_REF_NAMES = arrayOf(
@@ -136,63 +142,91 @@ object KomaSystem {
     }
 
     /**
-     * Returns the closest Arel-Ezgi-Uzdilek perde name and deviation relative to the closest named perde.
+     * Snaps any integer koma [0..52] to the nearest canonical 24-perde AEU koma position.
      */
-    fun getPerdeName(komaClass: Int, octaveShift: Int = 0): String {
+    fun snapToNearestAeuKoma(komaClass: Int): Int {
         val wrapped = wrapKomaInt(komaClass)
-        val exact = RAST_BASED_PERDE_MAP[wrapped]
-        if (exact != null) {
-            return when {
-                octaveShift >= 1 -> when (wrapped) {
-                    0 -> "Gerdâniye"
-                    9 -> "Muhayyer"
-                    13 -> "Sünbüle"
-                    17 -> "Tîz Segâh"
-                    18 -> "Tîz Bûselik"
-                    22 -> "Tîz Çargâh"
-                    31 -> "Tîz Nevâ"
-                    40 -> "Tîz Hüseynî"
-                    else -> "Tîz $exact"
-                }
-                octaveShift <= -1 -> when (wrapped) {
-                    31 -> "Yegâh"
-                    40 -> "Hüseynî Aşîran"
-                    44 -> "Acemaşîran"
-                    48 -> "Irak"
-                    49 -> "Geveşt"
-                    else -> "Kaba $exact"
-                }
-                else -> exact
-            }
-        }
-        // Find closest named perde
+        if (RAST_BASED_PERDE_MAP.containsKey(wrapped)) return wrapped
         var bestKey = 0
         var bestDist = Int.MAX_VALUE
-        for (key in RAST_BASED_PERDE_MAP.keys) {
+        for (key in AEU_24_PERDE_KOMAS) {
             val d = circularKomaDistance(wrapped, key)
             if (d < bestDist) {
                 bestDist = d
                 bestKey = key
             }
         }
-        val base = RAST_BASED_PERDE_MAP[bestKey] ?: "Rast"
-        val signedDiff = signedCircularKomaDiff(wrapped, bestKey)
-        val suffix = if (signedDiff > 0) "+${signedDiff}k" else "${signedDiff}k"
-        return "$base$suffix"
+        return bestKey
     }
 
     /**
-     * Formats the exact tonic name (e.g., "Dügâh", "Rast", "Segâh") from a 0..52 koma shift.
+     * Snaps a continuous koma position to the nearest canonical 24-perde AEU class
+     * and returns its signed deviation relative to that canonical perde.
+     */
+    fun snapContinuousToAeu24(continuousKoma: Double): Pair<Int, Double> {
+        val wrapped = wrapKoma(continuousKoma)
+        var bestKey = 0
+        var bestAbsDist = Double.MAX_VALUE
+        var bestSigned = 0.0
+        for (key in AEU_24_PERDE_KOMAS) {
+            var d = wrapped - key.toDouble()
+            if (d > KOMAS_PER_OCTAVE / 2.0) d -= KOMAS_PER_OCTAVE
+            if (d < -KOMAS_PER_OCTAVE / 2.0) d += KOMAS_PER_OCTAVE
+            val a = abs(d)
+            if (a < bestAbsDist) {
+                bestAbsDist = a
+                bestKey = key
+                bestSigned = d
+            }
+        }
+        return bestKey to bestSigned
+    }
+
+    /**
+     * Returns the closest canonical Arel-Ezgi-Uzdilek 24-perde name without
+     * distracting "+1k" / "-2k" suffixes.
+     */
+    fun getPerdeName(komaClass: Int, octaveShift: Int = 0): String {
+        val snapped = snapToNearestAeuKoma(komaClass)
+        val exact = RAST_BASED_PERDE_MAP[snapped] ?: "Rast"
+        return when {
+            octaveShift >= 1 -> when (snapped) {
+                0 -> "Gerdâniye"
+                9 -> "Muhayyer"
+                13 -> "Sünbüle"
+                17 -> "Tîz Segâh"
+                18 -> "Tîz Bûselik"
+                22 -> "Tîz Çargâh"
+                31 -> "Tîz Nevâ"
+                40 -> "Tîz Hüseynî"
+                else -> "Tîz $exact"
+            }
+            octaveShift <= -1 -> when (snapped) {
+                31 -> "Yegâh"
+                40 -> "Hüseynî Aşîran"
+                44 -> "Acemaşîran"
+                48 -> "Irak"
+                49 -> "Geveşt"
+                else -> "Kaba $exact"
+            }
+            else -> exact
+        }
+    }
+
+    /**
+     * Formats the closest canonical 24-perde tonic name (e.g., "Dügâh", "Rast", "Segâh").
      */
     fun getTonicName(tonicKoma: Int): String = getPerdeName(tonicKoma, octaveShift = 0)
 
     /**
-     * Renames a pitch relative to a detected tonic (karar).
+     * Renames a pitch relative to a detected tonic (karar), snapping cleanly
+     * to the nearest canonical 24-perde interval label.
      */
     fun getRelativeDegreeLabel(komaClass: Int, tonicKoma: Int): String {
         val rel = wrapKomaInt(komaClass - tonicKoma)
         DEGREE_LABELS_FROM_KARAR[rel]?.let { return it }
-        return "+$rel k"
+        val snapped = snapToNearestAeuKoma(rel)
+        return DEGREE_LABELS_FROM_KARAR[snapped] ?: "Karar"
     }
 
     /**

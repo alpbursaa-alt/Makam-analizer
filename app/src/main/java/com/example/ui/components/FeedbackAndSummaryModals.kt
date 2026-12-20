@@ -440,8 +440,13 @@ fun SessionSummaryDialog(
                 }
 
                 if (summary.usedKomaClasses.isNotEmpty()) {
+                    val cleanNames = summary.usedKomaClasses
+                        .map { KomaSystem.getPerdeName(it) }
+                        .distinct()
+                        .take(10)
+                        .joinToString(", ")
                     Text(
-                        text = "Kullanılan perdeler: ${summary.usedKomaClasses.take(10).joinToString(", ") { KomaSystem.getPerdeName(it) }}",
+                        text = "Kullanılan perdeler: $cleanNames",
                         style = MaterialTheme.typography.bodyMedium,
                         color = IznikTurquoise
                     )

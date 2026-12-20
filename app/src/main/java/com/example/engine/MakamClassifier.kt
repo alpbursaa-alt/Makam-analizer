@@ -9,6 +9,7 @@ import com.example.dsp.KomaSystem
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.sqrt
 
 /**
@@ -26,10 +27,16 @@ class MakamClassifier {
 
     companion object {
         const val BINS = KomaSystem.BINS_PER_OCTAVE // 106
-        private const val SIGMA_BINS = 3.0 // 1.5 komas = 3.0 half-koma bins
-        private const val TWO_SIGMA_SQ = 2.0 * SIGMA_BINS * SIGMA_BINS
+        // Soft Gaussian kernel widths in half-koma bins (1 koma = 2 bins)
+        private const val PILLAR_SIGMA_BINS = 3.3    // 1.65 komas for karar / 4th / 5th
+        private const val BASE_SIGMA_BINS = 3.7      // 1.85 komas for standard 24-perde degrees
+        private const val FLEX_DOWN_SIGMA_BINS = 4.5 // 2.25 komas downward drift on mücenneb/Segâh
         private const val PAUSE_THRESHOLD_MS = 280L
         private const val MIN_ENERGY_FOR_CLASSIFY = 2.5
+
+        // Degrees relative to karar known to flex downward in Turkish vocal/ezan practice
+        private val FLEXIBLE_MUCENNEB_DEGREES = setOf(4, 5, 8, 13, 14, 17, 35, 36, 39, 44, 48)
+        private val PILLAR_DEGREES = setOf(0, 22, 31, 53)
 
         /**
          * Suggests refined theoretical weights (agirlik) for a "dogrulanmali" makam
@@ -97,7 +104,7 @@ class MakamClassifier {
         val key: Int,
         val template: DoubleArray,
         val tplProb: DoubleArray,
-        val forbiddenMask: BooleanArray,
+        val outOfScalePenalty: DoubleArray,
         val distinctiveBins: List<Int>,
         val norm: Double
     )
@@ -576,7 +583,7 @@ class MakamClassifier {
             val tv = tpl[b]
             dot += ov * tv
             totalShiftedMass += ov
-            if (cached.forbiddenMask[b]) forbiddenMass += ov
+            forbiddenMass += ov * cached.outOfScalePenalty[b]
 
             val p = obsProb[obsIdx]
             val q = tplProb[b]
@@ -591,7 +598,7 @@ class MakamClassifier {
         val jsSim = (1.0 - (jsSum / ln(2.0)).coerceIn(0.0, 1.0)).coerceIn(0.0, 1.0)
 
         val forbiddenRatio = if (totalShiftedMass > 1e-9) (forbiddenMass / totalShiftedMass) else 0.0
-        val forbiddenPenalty = (forbiddenRatio * 0.42).coerceAtMost(0.32)
+        val forbiddenPenalty = (forbiddenRatio * 0.36).coerceAtMost(0.28)
 
         var distinctiveBonus = 0.0
         if (cached.distinctiveBins.isNotEmpty() && totalShiftedMass > 1e-9) {
@@ -679,28 +686,39 @@ class MakamClassifier {
         if (existing != null && existing.key == hash) return existing
 
         val template = DoubleArray(BINS)
-        val nearScale = BooleanArray(BINS)
+        val maxCoverage = DoubleArray(BINS)
 
         for (i in makam.dizi.indices) {
-            val koma = KomaSystem.wrapKomaInt(makam.dizi[i])
+            val rawKoma = makam.dizi[i]
+            val koma = KomaSystem.wrapKomaInt(rawKoma)
             val centerBin = koma * 2
             val w = makam.agirlik.getOrElse(i) { 0.45 }.coerceIn(0.1, 1.0)
+            val isPillar = rawKoma in PILLAR_DEGREES || koma in PILLAR_DEGREES
+            val isFlexible = !isPillar && koma in FLEXIBLE_MUCENNEB_DEGREES
+            val sigmaUp = if (isPillar) PILLAR_SIGMA_BINS else BASE_SIGMA_BINS
+            val sigmaDown = if (isFlexible) FLEX_DOWN_SIGMA_BINS else sigmaUp
+
             for (b in 0 until BINS) {
-                val dist = circularBinDist(b, centerBin).toDouble()
-                val g = w * exp(-(dist * dist) / TWO_SIGMA_SQ)
-                if (g > template[b]) template[b] = g
-                if (dist <= 3.5) nearScale[b] = true
+                val signedDist = signedCircularBinDiff(b, centerBin).toDouble()
+                val sigma = if (signedDist < 0.0) sigmaDown else sigmaUp
+                val g = exp(-(signedDist * signedDist) / (2.0 * sigma * sigma))
+                val weighted = w * g
+                if (weighted > template[b]) template[b] = weighted
+                if (g > maxCoverage[b]) maxCoverage[b] = g
             }
         }
 
         val gucluBin = KomaSystem.wrapKomaInt(makam.guclu) * 2
         template[gucluBin] = maxOf(template[gucluBin], 0.90)
 
-        val forbidden = BooleanArray(BINS) { !nearScale[it] }
+        // Smooth continuous out-of-scale penalty (zero hard cliff at ±1.75 komas)
+        val outOfScalePenalty = DoubleArray(BINS) { b ->
+            (1.0 - maxCoverage[b]).coerceIn(0.0, 1.0).pow(1.65)
+        }
         val distBins = makam.ayirtedici.map { KomaSystem.wrapKomaInt(it) * 2 }
         val norm = vectorNorm(template)
         val tplProb = normalizeProb(template)
-        val created = CachedTemplate(hash, template, tplProb, forbidden, distBins, norm)
+        val created = CachedTemplate(hash, template, tplProb, outOfScalePenalty, distBins, norm)
         templateCache[makam.id] = created
         return created
     }
@@ -734,6 +752,13 @@ class MakamClassifier {
     private fun circularBinDist(a: Int, b: Int): Int {
         val d = abs(a - b)
         return minOf(d, BINS - d)
+    }
+
+    private fun signedCircularBinDiff(target: Int, ref: Int): Int {
+        var d = target - ref
+        if (d > BINS / 2) d -= BINS
+        if (d < -BINS / 2) d += BINS
+        return d
     }
 
     /**

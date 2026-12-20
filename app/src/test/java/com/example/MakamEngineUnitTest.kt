@@ -910,4 +910,113 @@ class MakamEngineUnitTest {
         }
         assertTrue("Soft ezan fade above close threshold should stay voiced", softFrame.isVoiced)
     }
+
+    @Test
+    fun aeu24PerdeSnappingNeverOutputsPlusMinusKSuffixes() {
+        assertEquals(24, KomaSystem.AEU_24_PERDE_KOMAS.size)
+        val suffixRegex = Regex("[+-]\\d+k")
+        for (k in 0 until KomaSystem.KOMAS_PER_OCTAVE) {
+            val name = KomaSystem.getPerdeName(k)
+            val tonicName = KomaSystem.getTonicName(k)
+            assertTrue("Perde name for $k should not contain +/-k suffix, got '$name'", !suffixRegex.containsMatchIn(name))
+            assertTrue("Tonic name for $k should not contain +/-k suffix, got '$tonicName'", !suffixRegex.containsMatchIn(tonicName))
+            val rel = KomaSystem.getRelativeDegreeLabel(k, 9)
+            assertTrue("Relative degree for $k should snap cleanly, got '$rel'", !rel.startsWith("+"))
+        }
+        // 28 is 1 koma sharp of Hicaz (27) -> snaps cleanly to Hicaz
+        assertEquals("Hicaz", KomaSystem.getPerdeName(28))
+        // 16 is 1 koma flat of Segâh (17) -> snaps cleanly to Segâh
+        assertEquals("Segâh", KomaSystem.getPerdeName(16))
+        // Continuous snapping helper returns canonical AEU index
+        val (snapped, dev) = KomaSystem.snapContinuousToAeu24(27.8)
+        assertEquals(27, snapped)
+        assertTrue("Expected positive deviation from Hicaz, got $dev", dev > 0.5 && dev < 1.0)
+    }
+
+    @Test
+    fun softGaussianPrefersUssakUnderFlattenedSegahIntonation() {
+        val ussak = Makam(
+            id = "ussak", ad = "Uşşak", dizi = listOf(0, 8, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.45, 0.9, 0.55, 0.4, 0.35, 0.5),
+            guclu = 22, seyir = "cikici", ayirtedici = listOf(8, 22), varsayilanKararPerde = 9
+        )
+        val buselik = Makam(
+            id = "buselik", ad = "Buselik", dizi = listOf(0, 9, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.5, 0.75, 0.45, 0.9, 0.45, 0.6, 0.6),
+            guclu = 31, seyir = "cikici-inici", ayirtedici = listOf(9, 13), varsayilanKararPerde = 9
+        )
+        val kurdi = Makam(
+            id = "kurdi", ad = "Kürdî", dizi = listOf(0, 4, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.5, 0.9, 0.5, 0.4, 0.4, 0.5),
+            guclu = 22, seyir = "cikici", ayirtedici = listOf(4, 22), varsayilanKararPerde = 9
+        )
+
+        val classifier = MakamClassifier()
+        // Real Turkish ezan Uşşak sung on Dügâh (9) with Segâh flattened ~2 komas (8 -> 6)
+        val shift = 9.0
+        val notes = listOf(0.0, 0.0, 6.0, 6.0, 6.0, 13.0, 22.0, 22.0, 22.0, 31.0, 22.0, 13.0, 6.0, 6.0, 0.0, 0.0)
+        var t = 0L
+        for (rep in 0..3) {
+            for (n in notes) {
+                val koma = shift + n
+                repeat(4) {
+                    classifier.addObservation(
+                        timestampMs = t,
+                        freqHz = KomaSystem.komaToFreq(koma),
+                        confidence = 0.92,
+                        continuousKoma = koma,
+                        deviationKoma = 0.0
+                    )
+                    t += 20L
+                }
+            }
+        }
+        val top = classifier.classify(listOf(ussak, buselik, kurdi), emptyMap(), useShortWindow = false)
+        assertTrue("Expected top candidates", top.isNotEmpty())
+        assertEquals(
+            "Uşşak should remain #1 even when Segâh is sung 2 komas flat (got ${top.map { "${it.makam.ad}:${it.confidencePercent}" }})",
+            "ussak",
+            top.first().makam.id
+        )
+    }
+
+    @Test
+    fun softGaussianPreservesRastHicazKurdiSeparation() {
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48), varsayilanKararPerde = 0
+        )
+        val hicaz = Makam(
+            id = "hicaz", ad = "Hicaz", dizi = listOf(0, 5, 17, 22, 31, 39, 44, 53),
+            agirlik = listOf(1.0, 0.82, 0.85, 0.9, 0.5, 0.5, 0.4, 0.55),
+            guclu = 22, seyir = "cikici-inici", ayirtedici = listOf(5, 17), varsayilanKararPerde = 9
+        )
+        val kurdi = Makam(
+            id = "kurdi", ad = "Kürdî", dizi = listOf(0, 4, 13, 22, 31, 35, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.5, 0.9, 0.5, 0.4, 0.4, 0.5),
+            guclu = 22, seyir = "cikici", ayirtedici = listOf(4, 22), varsayilanKararPerde = 9
+        )
+
+        val classifier = MakamClassifier()
+        val notes = listOf(0, 9, 17, 22, 31, 40, 48, 53, 48, 40, 31, 22, 17, 9, 0)
+        var t = 0L
+        for (rep in 0..3) {
+            for (n in notes) {
+                repeat(4) {
+                    classifier.addObservation(
+                        timestampMs = t,
+                        freqHz = KomaSystem.komaToFreq(n.toDouble()),
+                        confidence = 0.93,
+                        continuousKoma = n.toDouble(),
+                        deviationKoma = 0.0
+                    )
+                    t += 20L
+                }
+            }
+        }
+        val top = classifier.classify(listOf(rast, hicaz, kurdi), emptyMap(), useShortWindow = false)
+        assertTrue("Expected non-empty candidates", top.isNotEmpty())
+        assertEquals("Rast must clearly beat Hicaz and Kürdî", "rast", top.first().makam.id)
+    }
 }
