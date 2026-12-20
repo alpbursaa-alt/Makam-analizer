@@ -414,6 +414,128 @@ class MakamClassifier {
         }
     }
 
+    /**
+     * Full-pass retrospective classification over externally aggregated batch histograms
+     * (no exponential decay, no EMA lag). Reuses the exact same theoretical templates,
+     * forbidden-pitch penalty, cadence/asma-karar bonuses, seyir/entry register bonuses,
+     * and personal template blending as the dynamic streaming engine.
+     */
+    fun classifyFromBatch(
+        makams: List<Makam>,
+        personalTemplates: Map<String, PersonalTemplate>,
+        batchHistogram: DoubleArray,
+        batchCadenceHistogram: DoubleArray,
+        batchAsmaKararHistogram: DoubleArray,
+        finalBin: Int,
+        seyirDetected: String?,
+        entryRegister: String?
+    ): List<MakamCandidate> {
+        val energy = batchHistogram.sum()
+        if (energy < MIN_ENERGY_FOR_CLASSIFY || makams.isEmpty()) return emptyList()
+
+        val obsProb = DoubleArray(BINS) { batchHistogram[it] / energy }
+        val obsNorm = vectorNorm(batchHistogram)
+        if (obsNorm < 1e-9) return emptyList()
+
+        val savedCadence = cadenceHist.copyOf()
+        val savedAsma = asmaKararHist.copyOf()
+        try {
+            System.arraycopy(batchCadenceHistogram, 0, cadenceHist, 0, BINS)
+            System.arraycopy(batchAsmaKararHistogram, 0, asmaKararHist, 0, BINS)
+
+            val cadenceSum = cadenceHist.sum()
+            val asmaSum = asmaKararHist.sum()
+            val bestPerMakam = ArrayList<MakamCandidate>(makams.size)
+
+            for (makam in makams) {
+                val cached = if (makam.dizi.isNotEmpty()) getOrBuildTemplate(makam) else null
+                val personal = personalTemplates[makam.id]
+                val hasPersonal = personal != null && personal.totalDurationSec >= 5.0
+                if (cached == null && !hasPersonal) continue
+
+                val personalWeight = if (hasPersonal) {
+                    val pDurMin = personal.totalDurationSec / 60.0
+                    if (cached == null) 1.0
+                    else (0.50 + (pDurMin / 20.0) * 0.20).coerceIn(0.50, 0.70)
+                } else 0.0
+                val theoWeight = 1.0 - personalWeight
+                val personalNorm = if (hasPersonal) vectorNorm(personal.histogram) else 0.0
+                val personalProb = if (hasPersonal) normalizeProb(personal.histogram) else null
+
+                var bestScore = Double.NEGATIVE_INFINITY
+                var bestTonic = makam.varsayilanKararPerde
+
+                for (tonic in 0 until KomaSystem.KOMAS_PER_OCTAVE) {
+                    val shiftBins = tonic * 2
+                    var combinedScore = 0.0
+
+                    if (cached != null && theoWeight > 0.0) {
+                        val theoScore = scoreAgainstTemplate(
+                            observed = batchHistogram,
+                            obsNorm = obsNorm,
+                            obsProb = obsProb,
+                            shiftBins = shiftBins,
+                            cached = cached,
+                            cadenceSum = cadenceSum,
+                            asmaSum = asmaSum,
+                            finalBin = finalBin,
+                            makam = makam,
+                            seyirDetected = seyirDetected,
+                            entryRegister = entryRegister
+                        )
+                        combinedScore += theoWeight * theoScore
+                    }
+
+                    if (hasPersonal && personalProb != null && personalNorm > 1e-9) {
+                        var dot = 0.0
+                        for (b in 0 until BINS) {
+                            dot += batchHistogram[(b + shiftBins) % BINS] * personal.histogram[b]
+                        }
+                        val cos = (dot / (obsNorm * personalNorm)).coerceIn(0.0, 1.0)
+                        val jsSim = 1.0 - jensenShannonDivergenceShifted(obsProb, personalProb, shiftBins)
+                        combinedScore += personalWeight * (cos * 0.55 + jsSim * 0.45)
+                    }
+
+                    if (tonic == makam.varsayilanKararPerde) {
+                        combinedScore += 0.018
+                    }
+
+                    if (combinedScore > bestScore) {
+                        bestScore = combinedScore
+                        bestTonic = tonic
+                    }
+                }
+
+                if (bestScore > Double.NEGATIVE_INFINITY) {
+                    val clamped = bestScore.coerceIn(0.0, 1.0)
+                    bestPerMakam.add(
+                        MakamCandidate(
+                            makam = makam,
+                            tonicKoma = bestTonic,
+                            tonicName = KomaSystem.getTonicName(bestTonic),
+                            score = clamped,
+                            confidencePercent = (clamped * 100.0).toInt().coerceIn(0, 99),
+                            personalWeightUsed = personalWeight
+                        )
+                    )
+                }
+            }
+
+            val sorted = bestPerMakam.sortedByDescending { it.score }
+            if (sorted.isEmpty()) return emptyList()
+            val topScore = sorted.first().score.coerceAtLeast(0.01)
+            return sorted.take(3).map { cand ->
+                val relativeBoost = (cand.score / topScore)
+                val calibratedPct = ((cand.score * 0.65 + relativeBoost * cand.score * 0.35) * 116.0)
+                    .toInt().coerceIn(1, 98)
+                cand.copy(confidencePercent = calibratedPct)
+            }
+        } finally {
+            System.arraycopy(savedCadence, 0, cadenceHist, 0, BINS)
+            System.arraycopy(savedAsma, 0, asmaKararHist, 0, BINS)
+        }
+    }
+
     private fun scoreAgainstTemplate(
         observed: DoubleArray,
         obsNorm: Double,

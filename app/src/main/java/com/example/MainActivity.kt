@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LibraryMusic
@@ -59,6 +61,7 @@ import com.example.ui.AnalysisMode
 import com.example.ui.MakamViewModel
 import com.example.ui.components.PostPerformanceFeedbackDialog
 import com.example.ui.components.SessionSummaryDialog
+import com.example.ui.screens.BatchAnalysisScreen
 import com.example.ui.screens.HistorySettingsScreen
 import com.example.ui.screens.ListenScreen
 import com.example.ui.screens.MakamDbScreen
@@ -78,6 +81,7 @@ private enum class AppTab(
     val iconUnselected: ImageVector
 ) {
     LISTEN("listen", R.string.nav_listen, Icons.Rounded.GraphicEq, Icons.Outlined.GraphicEq),
+    BATCH("batch", R.string.nav_batch, Icons.Rounded.Analytics, Icons.Outlined.Analytics),
     TEACH("teach", R.string.nav_teach, Icons.Rounded.School, Icons.Outlined.School),
     MAKAMS("makams", R.string.nav_makams, Icons.Rounded.LibraryMusic, Icons.Outlined.LibraryMusic),
     HISTORY("history", R.string.nav_history, Icons.Rounded.History, Icons.Outlined.History)
@@ -101,6 +105,7 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
     val view = LocalView.current
     var currentTab by remember { mutableStateOf(AppTab.LISTEN) }
     val liveState by vm.liveState.collectAsStateWithLifecycle()
+    val batchState by vm.batchState.collectAsStateWithLifecycle()
     val playbackState by vm.playbackState.collectAsStateWithLifecycle()
     val filePlayerState by vm.filePlayerState.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
@@ -139,6 +144,8 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
             showPermissionRationale = true
         } else if (currentTab == AppTab.LISTEN) {
             vm.startLiveMic()
+        } else if (currentTab == AppTab.BATCH) {
+            vm.startBatchAnalysis()
         }
     }
 
@@ -279,6 +286,19 @@ private fun MakamAppRoot(vm: MakamViewModel = viewModel()) {
                     onToggleFilePlay = { vm.toggleFilePlayPause() },
                     onSeekFile = { ms -> vm.seekFileTo(ms) },
                     onCloseFilePlayer = { vm.closeFilePlayer() }
+                )
+
+                AppTab.BATCH -> BatchAnalysisScreen(
+                    state = batchState,
+                    makams = makams,
+                    analysisProfile = settings.analysisProfile,
+                    hasMicPermission = hasMicPermission,
+                    onRequestMicPermission = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                    onStartRecording = { vm.startBatchAnalysis() },
+                    onStopAndAnalyze = { vm.stopAndAnalyzeBatch() },
+                    onCancelRecording = { vm.cancelBatchAnalysis() },
+                    onResetToIdle = { vm.resetBatchToIdle() },
+                    onConfirmMakam = { makam, tonicKoma -> vm.confirmBatchResult(makam, tonicKoma) }
                 )
 
                 AppTab.TEACH -> TeachScreen(

@@ -12,6 +12,8 @@ import com.example.audio.MakamSynthesizer
 import com.example.audio.SeyirComposer
 import com.example.data.AnalysisProfile
 import com.example.data.AppSettings
+import com.example.data.BatchPhase
+import com.example.data.BatchUiState
 import com.example.data.FeedEntry
 import com.example.data.InstrumentType
 import com.example.data.JsonCodec
@@ -32,6 +34,7 @@ import com.example.data.db.LearningEventEntity
 import com.example.data.db.SessionEntity
 import com.example.dsp.KomaSystem
 import com.example.dsp.PitchFrame
+import com.example.engine.BatchMakamAnalyzer
 import com.example.engine.MakamClassifier
 import com.example.engine.ModulationTracker
 import kotlinx.coroutines.CancellationException
@@ -49,7 +52,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
-enum class AnalysisMode { IDLE, LIVE_MIC, FILE_ANALYSIS, TEACH, CALIBRATION }
+enum class AnalysisMode { IDLE, LIVE_MIC, FILE_ANALYSIS, TEACH, CALIBRATION, BATCH }
 
 data class PendingFeedback(
     val sourceType: String,
@@ -153,10 +156,29 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
     private val _lastSummary = MutableStateFlow<SessionSummaryUi?>(null)
     val lastSummary: StateFlow<SessionSummaryUi?> = _lastSummary.asStateFlow()
 
+    private val _batchState = MutableStateFlow(BatchUiState())
+    val batchState: StateFlow<BatchUiState> = _batchState.asStateFlow()
+
     @OptIn(ExperimentalCoroutinesApi::class)
     private val analysisDispatcher = Dispatchers.Default.limitedParallelism(1)
     private val sessionGeneration = AtomicLong(0L)
     private val seyirPlayToken = AtomicLong(0L)
+
+    // Isolated batch recording state (accessed strictly on analysisDispatcher)
+    private val batchFrames = ArrayList<PitchFrame>(2048)
+    private val batchDynamicClassifier = MakamClassifier()
+    private var batchLastDynamicTop: List<MakamCandidate> = emptyList()
+    private var batchLastDynamicClassifyMs: Long = -1000L
+    private var batchStartedAtMs: Long = 0L
+    private var batchLastVoicedTsMs: Long = -1L
+    private var batchVoicedMs: Long = 0L
+    private var batchBreathCount: Int = 0
+    private var batchPhraseCount: Int = 0
+    private var batchStableNoteCount: Int = 0
+    private var batchRunAnchorKoma: Double = Double.NaN
+    private var batchRunAccumMs: Long = 0L
+    private var batchRunCounted: Boolean = false
+    private var batchLastUiUpdateMs: Long = -100L
 
     private var activeJob: Job? = null
     private var sessionStartedAtMs: Long = 0L
@@ -661,7 +683,286 @@ class MakamViewModel(application: Application) : AndroidViewModel(application) {
             if (!settings.value.saveRawAudio && savedPath != null) {
                 try { File(savedPath).delete() } catch (_: Exception) {}
             }
+            if (prevMode == AnalysisMode.BATCH && _batchState.value.phase == BatchPhase.RECORDING) {
+                _batchState.update { it.copy(phase = BatchPhase.IDLE, isVoicedNow = false, isBreathPause = false) }
+            }
             _liveState.update { it.copy(mode = AnalysisMode.IDLE, isNoisyEnvironment = false) }
+        }
+    }
+
+    private fun resetBatchAccumulatorsLocked() {
+        batchFrames.clear()
+        batchDynamicClassifier.reset()
+        batchLastDynamicTop = emptyList()
+        batchLastDynamicClassifyMs = -1000L
+        batchStartedAtMs = System.currentTimeMillis()
+        batchLastVoicedTsMs = -1L
+        batchVoicedMs = 0L
+        batchBreathCount = 0
+        batchPhraseCount = 0
+        batchStableNoteCount = 0
+        batchRunAnchorKoma = Double.NaN
+        batchRunAccumMs = 0L
+        batchRunCounted = false
+        batchLastUiUpdateMs = -100L
+    }
+
+    fun startBatchAnalysis() {
+        stopCurrentSession(openFeedback = false)
+        val myGen = sessionGeneration.incrementAndGet()
+
+        _liveState.update { it.copy(mode = AnalysisMode.BATCH, errorMessage = null) }
+        _batchState.value = BatchUiState(phase = BatchPhase.RECORDING)
+
+        activeJob = viewModelScope.launch(analysisDispatcher) {
+            if (sessionGeneration.get() != myGen) return@launch
+            resetBatchAccumulatorsLocked()
+            try {
+                audioEngine.capturePitchStream(
+                    confidenceThresholdProvider = { settings.value.confidenceThreshold },
+                    voiceRangeProvider = { settings.value.voiceRange },
+                    engineModeProvider = { settings.value.pitchEngineMode },
+                    vibratoSmoothingProvider = { settings.value.vibratoSmoothing },
+                    analysisProfileProvider = { settings.value.analysisProfile },
+                    saveRawAudio = false
+                ).collect { frame ->
+                    if (sessionGeneration.get() != myGen) return@collect
+                    handleBatchFrameLocked(frame)
+                }
+            } catch (_: CancellationException) {
+            } catch (e: Exception) {
+                if (sessionGeneration.get() == myGen) {
+                    _batchState.update {
+                        it.copy(
+                            phase = BatchPhase.IDLE,
+                            isVoicedNow = false,
+                            isBreathPause = false,
+                            errorHint = e.message ?: "Mikrofon akışı sırasında hata oluştu."
+                        )
+                    }
+                    _liveState.update {
+                        it.copy(
+                            mode = AnalysisMode.IDLE,
+                            errorMessage = e.message ?: "Mikrofon akışı sırasında hata oluştu."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleBatchFrameLocked(frame: PitchFrame) {
+        // Cap raw frame storage at ~3 minutes (18,000 frames @ 100 Hz) to keep memory bounded
+        if (batchFrames.size < 18_000) {
+            batchFrames.add(frame)
+        }
+
+        val cfg = settings.value
+        val isBreathNow = !frame.isVoiced || frame.isNoisy
+        var currentPerde: String? = null
+
+        if (!isBreathNow && frame.freqHz > 0.0) {
+            val reading = KomaSystem.analyzeFrequency(
+                freqHz = frame.freqHz,
+                referenceA4Hz = cfg.referenceA4Hz,
+                ahenkOffsetKoma = cfg.ahenk.offsetKoma
+            )
+            currentPerde = reading.perdeName
+
+            val gapMs = if (batchLastVoicedTsMs >= 0L) (frame.timestampMs - batchLastVoicedTsMs).coerceAtLeast(0L) else 0L
+            val isNewPhrase = batchLastVoicedTsMs < 0L || gapMs >= BatchMakamAnalyzer.BREATH_GAP_MS
+            val stepMs = if (batchLastVoicedTsMs >= 0L && gapMs in 1L..240L) gapMs else 10L
+            batchVoicedMs += stepMs
+            batchLastVoicedTsMs = frame.timestampMs
+
+            if (isNewPhrase) {
+                batchPhraseCount++
+                if (batchPhraseCount > 1) batchBreathCount++
+                batchRunAnchorKoma = reading.continuousKoma
+                batchRunAccumMs = stepMs
+                batchRunCounted = false
+            } else if (!batchRunAnchorKoma.isNaN() && kotlin.math.abs(reading.continuousKoma - batchRunAnchorKoma) <= 1.15) {
+                batchRunAccumMs += stepMs
+                if (!batchRunCounted && batchRunAccumMs >= BatchMakamAnalyzer.MIN_NOTE_DURATION_MS) {
+                    batchStableNoteCount++
+                    batchRunCounted = true
+                }
+            } else {
+                batchRunAnchorKoma = reading.continuousKoma
+                batchRunAccumMs = stepMs
+                batchRunCounted = false
+            }
+
+            // Quietly feed the isolated dynamic engine on the exact same audio stream
+            batchDynamicClassifier.addObservation(
+                timestampMs = frame.timestampMs,
+                freqHz = frame.freqHz,
+                confidence = frame.confidence,
+                continuousKoma = reading.continuousKoma,
+                deviationKoma = reading.deviationKoma,
+                shortHalfLifeSec = cfg.shortWindowSec,
+                longHalfLifeSec = cfg.longWindowSec * 0.45,
+                calibrationBiasKoma = cfg.calibrationBiasKoma,
+                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null,
+                profile = cfg.analysisProfile
+            )
+        }
+
+        if (frame.timestampMs - batchLastDynamicClassifyMs >= 220L) {
+            batchLastDynamicClassifyMs = frame.timestampMs
+            val currentMakams = makams.value
+            val currentTemplates = personalTemplates.value
+            batchLastDynamicTop = batchDynamicClassifier.classify(
+                makams = currentMakams,
+                personalTemplates = currentTemplates,
+                useShortWindow = false,
+                profile = cfg.analysisProfile
+            )
+        }
+
+        if (frame.timestampMs - batchLastUiUpdateMs >= 60L) {
+            batchLastUiUpdateMs = frame.timestampMs
+            val breathFlag = isBreathNow && batchPhraseCount > 0 &&
+                (frame.timestampMs - batchLastVoicedTsMs) >= 180L
+            _batchState.update {
+                it.copy(
+                    elapsedMs = frame.timestampMs,
+                    voicedMs = batchVoicedMs,
+                    currentRmsDb = frame.rmsDb,
+                    isVoicedNow = !isBreathNow,
+                    isBreathPause = breathFlag,
+                    breathCount = batchBreathCount,
+                    phraseCount = batchPhraseCount,
+                    stableNoteCount = batchStableNoteCount,
+                    currentPerdeName = currentPerde ?: it.currentPerdeName
+                )
+            }
+        }
+    }
+
+    fun stopAndAnalyzeBatch() {
+        if (_batchState.value.phase != BatchPhase.RECORDING) return
+        val myGen = sessionGeneration.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        _liveState.update { it.copy(mode = AnalysisMode.IDLE, isNoisyEnvironment = false) }
+        _batchState.update { it.copy(phase = BatchPhase.ANALYZING, isVoicedNow = false, isBreathPause = false) }
+
+        val cfg = settings.value
+        val currentMakams = makams.value
+        val currentTemplates = personalTemplates.value
+
+        viewModelScope.launch(analysisDispatcher) {
+            val framesCopy = batchFrames.toList()
+            val dynamicTopCopy = batchLastDynamicTop.ifEmpty {
+                batchDynamicClassifier.classify(
+                    makams = currentMakams,
+                    personalTemplates = currentTemplates,
+                    useShortWindow = false,
+                    profile = cfg.analysisProfile
+                )
+            }
+            val report = BatchMakamAnalyzer.analyze(
+                frames = framesCopy,
+                makams = currentMakams,
+                personalTemplates = currentTemplates,
+                dynamicTop = dynamicTopCopy,
+                referenceA4Hz = cfg.referenceA4Hz,
+                ahenkOffsetKoma = cfg.ahenk.offsetKoma,
+                calibrationBiasKoma = cfg.calibrationBiasKoma,
+                perKomaBias = if (cfg.isCalibrated) cfg.perKomaBias else null
+            )
+            if (sessionGeneration.get() != myGen) return@launch
+            if (report == null) {
+                _batchState.value = BatchUiState(
+                    phase = BatchPhase.IDLE,
+                    errorHint = "Analiz için en az 2 saniyelik net ses kaydı gerekli. Lütfen tekrar deneyin."
+                )
+                showToast("Yeterli sesli kayıt algılanamadı (en az 2 sn gerekli).")
+            } else {
+                _batchState.update {
+                    it.copy(
+                        phase = BatchPhase.RESULT,
+                        report = report,
+                        isSavedToLearning = false,
+                        savedMakamName = null,
+                        errorHint = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelBatchAnalysis() {
+        sessionGeneration.incrementAndGet()
+        activeJob?.cancel()
+        activeJob = null
+        _liveState.update { it.copy(mode = AnalysisMode.IDLE, isNoisyEnvironment = false) }
+        _batchState.value = BatchUiState(phase = BatchPhase.IDLE)
+    }
+
+    fun resetBatchToIdle() {
+        _batchState.value = BatchUiState(phase = BatchPhase.IDLE)
+    }
+
+    fun confirmBatchResult(chosenMakam: Makam, chosenTonicKoma: Int? = null) {
+        val currentBatch = _batchState.value
+        val report = currentBatch.report ?: return
+        if (currentBatch.isSavedToLearning) return
+
+        val tonicKoma = chosenTonicKoma
+            ?: report.batchTop.firstOrNull { it.makam.id == chosenMakam.id }?.tonicKoma
+            ?: report.dynamicTop.firstOrNull { it.makam.id == chosenMakam.id }?.tonicKoma
+            ?: report.batchTop.firstOrNull()?.tonicKoma
+            ?: chosenMakam.varsayilanKararPerde
+
+        val aligned = shiftHistogram(report.rawHistogram, tonicKoma * 2)
+        val durSec = (report.voicedDurationMs / 1000.0).coerceAtLeast(2.0)
+        val matchesBatch = report.batchTop.firstOrNull()?.makam?.id == chosenMakam.id
+        val weight = if (matchesBatch) 1.25 else 2.0
+
+        _batchState.update {
+            it.copy(isSavedToLearning = true, savedMakamName = chosenMakam.ad)
+        }
+
+        viewModelScope.launch {
+            repository.recordLearningEvent(
+                makam = chosenMakam,
+                histogram = aligned,
+                durationSec = durSec,
+                weightMultiplier = weight,
+                avgBiasKoma = report.avgSignedDeviation,
+                source = "toplu"
+            )
+            val mainSeg = SessionSegment(
+                id = "batch_main",
+                startMs = 0L,
+                endMs = report.totalDurationMs.coerceAtLeast(report.voicedDurationMs),
+                detectedMakamId = report.batchTop.firstOrNull()?.makam?.id ?: chosenMakam.id,
+                detectedMakamName = report.batchTop.firstOrNull()?.makam?.ad ?: chosenMakam.ad,
+                detectedTonicKoma = tonicKoma,
+                confirmedMakamId = chosenMakam.id,
+                confirmedMakamName = chosenMakam.ad,
+                avgAbsDeviation = report.avgAbsDeviation,
+                avgSignedDeviation = report.avgSignedDeviation,
+                avgConfidence = report.batchTop.firstOrNull()?.confidencePercent ?: 0
+            )
+            repository.saveSession(
+                SessionEntity(
+                    startedAtMs = if (batchStartedAtMs > 0L) batchStartedAtMs else System.currentTimeMillis(),
+                    durationMs = report.totalDurationMs.coerceAtLeast(report.voicedDurationMs),
+                    sourceType = "batch",
+                    primaryMakamId = chosenMakam.id,
+                    primaryMakamName = chosenMakam.ad,
+                    primaryTonicName = KomaSystem.getTonicName(tonicKoma),
+                    segmentsJson = JsonCodec.segmentsToJson(listOf(mainSeg)),
+                    modulationsJson = "[]",
+                    histogramJson = JsonCodec.doubleArrayToJson(report.rawHistogram),
+                    avgAbsDeviation = report.avgAbsDeviation,
+                    savedAudioPath = null
+                )
+            )
+            showToast("${chosenMakam.ad} toplu analiz sonucu kişisel öğrenmeye eklendi")
         }
     }
 

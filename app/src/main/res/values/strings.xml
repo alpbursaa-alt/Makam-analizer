@@ -4,9 +4,17 @@
 
     <!-- Navigation -->
     <string name="nav_listen">Dinle</string>
+    <string name="nav_batch">Toplu</string>
     <string name="nav_teach">Öğret</string>
     <string name="nav_makams">Makamlar</string>
     <string name="nav_history">Geçmiş</string>
+
+    <!-- Batch Analysis -->
+    <string name="batch_title">Toplu Analiz</string>
+    <string name="batch_subtitle">Ezan ve mırıldanma için nefes filtreli bütüncül tahmin</string>
+    <string name="batch_start_recording">Kaydı Başlat</string>
+    <string name="batch_stop_and_analyze">Durdur ve Analiz Et</string>
+    <string name="batch_result_title">Karşılaştırmalı Rapor</string>
 
     <!-- Statuses -->
     <string name="status_idle">Hazır · Mikrofon kapalı</string>

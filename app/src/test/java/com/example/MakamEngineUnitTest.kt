@@ -518,4 +518,120 @@ class MakamEngineUnitTest {
         assertEquals(0.35, segments[0].avgAbsDeviation, 0.001)
         assertEquals(-0.35, segments[0].avgSignedDeviation, 0.001)
     }
+
+    @Test
+    fun batchAnalyzerSegmentsBreathsFiltersOrnamentsAndRecognizesHicaz() {
+        val hicaz = Makam(
+            id = "hicaz", ad = "Hicaz", dizi = listOf(0, 5, 17, 22, 31, 39, 44, 53),
+            agirlik = listOf(1.0, 0.85, 0.85, 0.9, 0.5, 0.5, 0.4, 0.55),
+            guclu = 22, seyir = "cikici-inici", ayirtedici = listOf(5, 17), varsayilanKararPerde = 9
+        )
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48), varsayilanKararPerde = 0
+        )
+
+        val frames = mutableListOf<com.example.dsp.PitchFrame>()
+        var t = 0L
+        fun addNote(relKoma: Double, durationMs: Long, voiced: Boolean = true) {
+            val steps = (durationMs / 20L).toInt().coerceAtLeast(1)
+            val hz = if (voiced) KomaSystem.komaToFreq(9.0 + relKoma) else 0.0
+            repeat(steps) {
+                frames.add(com.example.dsp.PitchFrame(t, hz, if (voiced) 0.92 else 0.0, if (voiced) -20.0 else -65.0, voiced))
+                t += 20L
+            }
+        }
+
+        // Phrase 1 (Ezan-like opening with 40 ms off-scale grace blip that must be filtered out)
+        addNote(22.0, 600)
+        addNote(36.0, 40) // brief ornament blip (< 120 ms)
+        addNote(17.0, 700)
+        addNote(5.0, 650)
+        addNote(0.0, 900)
+        // Breath pause (600 ms >= 280 ms)
+        addNote(0.0, 600, voiced = false)
+        // Phrase 2
+        addNote(22.0, 700)
+        addNote(31.0, 500)
+        addNote(17.0, 600)
+        addNote(5.0, 600)
+        addNote(0.0, 900)
+
+        val dynamicMatch = listOf(MakamCandidate(hicaz, 9, "Dügâh", 0.85, 86, 0.0))
+        val report = com.example.engine.BatchMakamAnalyzer.analyze(
+            frames = frames,
+            makams = listOf(hicaz, rast),
+            personalTemplates = emptyMap(),
+            dynamicTop = dynamicMatch
+        )
+        assertTrue("Expected non-null batch report", report != null)
+        report!!
+        assertEquals(2, report.phraseCount)
+        assertEquals(1, report.breathCount)
+        assertTrue("Short recording (<10s voiced) flag should be true", report.isShortRecording)
+        assertEquals("hicaz", report.batchTop.first().makam.id)
+        assertTrue("Expected agreement with dynamic Hicaz", report.isAgreement)
+        assertEquals("Dügâh", report.cadencePerdeName)
+        // Off-scale 40 ms ornament at 9+36=45 must NOT appear in noteStats
+        assertTrue("Ornament blip should be filtered out", report.noteStats.none { it.komaClass == 45 })
+    }
+
+    @Test
+    fun batchAnalyzerDetectsDescendingContourAndFlagsDisagreement() {
+        val cargah = Makam(
+            id = "cargah", ad = "Çargâh", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.9, 0.45, 0.6, 0.65),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(18, 31), varsayilanKararPerde = 0
+        )
+        val mahur = Makam(
+            id = "mahur", ad = "Mahur", dizi = listOf(0, 9, 18, 22, 31, 40, 49, 53),
+            agirlik = listOf(1.0, 0.45, 0.5, 0.45, 0.72, 0.45, 0.62, 0.92),
+            guclu = 53, seyir = "inici", ayirtedici = listOf(18, 53), varsayilanKararPerde = 0
+        )
+
+        val frames = mutableListOf<com.example.dsp.PitchFrame>()
+        var t = 0L
+        val seq = listOf(53 to 700L, 49 to 500L, 40 to 500L, 31 to 500L, 22 to 450L, 18 to 450L, 9 to 450L, 0 to 900L)
+        for ((koma, dur) in seq) {
+            repeat((dur / 20L).toInt()) {
+                frames.add(com.example.dsp.PitchFrame(t, KomaSystem.komaToFreq(koma.toDouble()), 0.93, -18.0, true))
+                t += 20L
+            }
+        }
+
+        // Force disagreement by passing Çargâh as the dynamic candidate
+        val dynamicDiff = listOf(MakamCandidate(cargah, 0, "Rast", 0.75, 76, 0.0))
+        val report = com.example.engine.BatchMakamAnalyzer.analyze(
+            frames = frames,
+            makams = listOf(cargah, mahur),
+            personalTemplates = emptyMap(),
+            dynamicTop = dynamicDiff
+        )
+        assertTrue(report != null)
+        report!!
+        assertEquals("inici", report.seyirDetected)
+        assertEquals("tiz", report.entryRegister)
+        assertEquals("mahur", report.batchTop.first().makam.id)
+        assertTrue("Expected disagreement flag", !report.isAgreement)
+    }
+
+    @Test
+    fun batchAnalyzerReturnsNullWhenVoicedDurationTooShort() {
+        val rast = Makam(
+            id = "rast", ad = "Rast", dizi = listOf(0, 9, 17, 22, 31, 40, 48, 53),
+            agirlik = listOf(1.0, 0.45, 0.72, 0.45, 0.9, 0.45, 0.6, 0.7),
+            guclu = 31, seyir = "cikici", ayirtedici = listOf(17, 48)
+        )
+        val frames = List(30) { i ->
+            com.example.dsp.PitchFrame(i * 20L, KomaSystem.komaToFreq(0.0), 0.9, -20.0, true)
+        }
+        val report = com.example.engine.BatchMakamAnalyzer.analyze(
+            frames = frames,
+            makams = listOf(rast),
+            personalTemplates = emptyMap(),
+            dynamicTop = emptyList()
+        )
+        assertEquals(null, report)
+    }
 }
